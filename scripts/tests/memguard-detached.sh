@@ -13,6 +13,7 @@ fn=$(awk '/^start_memguard\(\) \{/ { on = 1 } on { print } on && /^\}/ { exit }'
 set -u
 docker() { echo true; }
 mem_avail_gb() { echo 50; }
+worker_ids() { echo 1; }
 worker_avail_gib() { echo 50; }
 at_least() { return 0; }
 worker_host() { echo worker; }

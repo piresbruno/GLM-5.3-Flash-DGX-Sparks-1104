@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Stop both ranks, save one gzipped archive with their logs and keep the newest LOG_KEEP (10).
-# Rank 0 goes first: it drains its requests and ends the follower's steps; then rank 1 on the worker.
+# Stop every rank, save one gzipped archive with their logs and keep the newest LOG_KEEP (10).
+# Rank 0 goes first: it drains its requests and ends the followers' steps; then rank 1 on WORKER and, at TP=3,
+# rank 2 on WORKER2.
 # A rank that still runs after the STOP_TIMEOUT stop gets docker kill; one still running after the kill
 # fails the stop, so a start aborts for a human instead of layering a second container onto a wedged
 # one (two ~100 GiB workloads on a 128 GB host wedged spark4 on 2026-11-03).
@@ -33,10 +34,10 @@ sys.exit(1) if type(n) is not int or n < 0 else print(n)' 2>/dev/null) || open='
 if [[ "$DRY_RUN" == 1 ]]; then
   log "Stop each rank only if its container carries the label tf.recipe=glm53-spark, rank 0 first (up to $STOP_TIMEOUT s each):"
   plan docker stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME"
-  plan ssh "$WORKER" docker stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME"
-  log "  Save both ranks' Docker output as $LOG_DIR/glm53-spark-<timestamp>.tar.gz; keep the newest $LOG_KEEP archives."
+  for i in $(configured_workers); do plan ssh "$(worker_target "$i")" docker stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME"; done
+  log "  Save every rank's Docker output as $LOG_DIR/glm53-spark-<timestamp>.tar.gz; keep the newest $LOG_KEEP archives."
   plan docker rm "$CONTAINER_NAME"
-  plan ssh "$WORKER" docker rm "$CONTAINER_NAME"
+  for i in $(configured_workers); do plan ssh "$(worker_target "$i")" docker rm "$CONTAINER_NAME"; done
   exit 0
 fi
 command -v docker >/dev/null || fail E_DEPENDENCY 'Missing command: docker.'
@@ -47,27 +48,29 @@ if [[ "${GLM_STOP_LOCK_HELD:-0}" != 1 ]]; then
   flock -n 8 || fail E_LOCK 'Another start, stop or preparation is in progress.'
 fi
 
-here=0 there=0
-if docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then here=1; fi
-if [[ -n "$WORKER" ]] && wssh docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then there=1; fi
-if (( here == 0 && there == 0 )); then
-  log "No container named $CONTAINER_NAME on either Spark. Nothing to stop."; exit 0
+declare -A running=()
+if docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then running[0]=1; fi
+for i in $(configured_workers); do
+  wssh "$i" docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 && running[$i]=1
+done
+if (( ${#running[@]} == 0 )); then
+  log "No container named $CONTAINER_NAME on any Spark. Nothing to stop."; exit 0
 fi
 
 # Each side is checked for this recipe's label before anything is stopped.
-if (( here )); then
+if [[ -n "${running[0]:-}" ]]; then
   [[ "$(docker inspect -f '{{index .Config.Labels "tf.recipe"}}' "$CONTAINER_NAME")" == glm53-spark ]] \
     || fail E_STOP "$CONTAINER_NAME here was not started by this recipe (no tf.recipe=glm53-spark label); not touching it."
 fi
-if (( there )); then
-  [[ "$(wssh docker inspect -f '{{index .Config.Labels "tf.recipe"}}' "$CONTAINER_NAME" 2>/dev/null || true)" == glm53-spark ]] \
-    || fail E_STOP "$CONTAINER_NAME on $(worker_host) was not started by this recipe; not touching it."
-fi
+for i in $(configured_workers); do
+  [[ -z "${running[$i]:-}" ]] || [[ "$(wssh "$i" docker inspect -f '{{index .Config.Labels "tf.recipe"}}' "$CONTAINER_NAME" 2>/dev/null || true)" == glm53-spark ]] \
+    || fail E_STOP "$CONTAINER_NAME on $(worker_host "$i") was not started by this recipe; not touching it."
+done
 
 RUN_LOG_DIR=$(readlink -f "$LOG_DIR/current" 2>/dev/null || true)
 [[ -n "$RUN_LOG_DIR" && -d "$RUN_LOG_DIR" ]] || { RUN_LOG_DIR="$LOG_DIR/run-stopped-$(date -u +%Y%m%dT%H%M%SZ)-$$"; mkdir -p "$RUN_LOG_DIR"; }
 
-if (( here )) && [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME")" == true ]]; then
+if [[ -n "${running[0]:-}" ]] && [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME")" == true ]]; then
   warn_open_requests
   log "Stopping rank 0 here (up to $STOP_TIMEOUT s; requests in progress get TF_DRAIN_S to finish)."
   docker stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME" >/dev/null 2>&1 || true
@@ -79,31 +82,38 @@ if (( here )) && [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME")
     fail E_STOP "Rank 0 still runs after stop and kill. A human must clean it up (docker ps; docker rm -f $CONTAINER_NAME) before a start can be trusted."
   fi
 fi
-if (( there )); then
-  log "Stopping rank 1 on $(worker_host)."
-  wssh docker stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  if [[ "$(wssh docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]]; then
-    warn W_STOP "Rank 1 still runs on $(worker_host) after the ${STOP_TIMEOUT}s stop; docker kill."
-    wssh docker kill "$CONTAINER_NAME" >/dev/null 2>&1 || true
+for i in $(configured_workers); do
+  [[ -n "${running[$i]:-}" ]] || continue
+  log "Stopping rank $i on $(worker_host "$i")."
+  wssh "$i" docker stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  if [[ "$(wssh "$i" docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]]; then
+    warn W_STOP "Rank $i still runs on $(worker_host "$i") after the ${STOP_TIMEOUT}s stop; docker kill."
+    wssh "$i" docker kill "$CONTAINER_NAME" >/dev/null 2>&1 || true
   fi
-  if [[ "$(wssh docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]]; then
-    fail E_STOP "Rank 1 on $(worker_host) still runs after stop and kill. A human must clean it up there (docker ps; docker rm -f $CONTAINER_NAME)."
+  if [[ "$(wssh "$i" docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]]; then
+    fail E_STOP "Rank $i on $(worker_host "$i") still runs after stop and kill. A human must clean it up there (docker ps; docker rm -f $CONTAINER_NAME)."
   fi
-fi
+done
 
-# Both ranks' output, saved before the containers go.
+# Every rank's output, saved before the containers go.
 mkdir -p "$LOG_DIR"
-(( here == 0 )) || docker logs --timestamps "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.log" 2>&1 || warn W_LOG 'Could not save rank 0 output.'
-(( here == 0 )) || docker inspect "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.json" 2>/dev/null || true
-(( there == 0 )) || wssh docker logs --timestamps "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank1.log" 2>&1 || warn W_LOG 'Could not save rank 1 output.'
-(( there == 0 )) || wssh docker inspect "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank1.json" 2>/dev/null || true
+[[ -z "${running[0]:-}" ]] || docker logs --timestamps "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.log" 2>&1 || warn W_LOG 'Could not save rank 0 output.'
+[[ -z "${running[0]:-}" ]] || docker inspect "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.json" 2>/dev/null || true
+for i in $(configured_workers); do
+  [[ -n "${running[$i]:-}" ]] || continue
+  wssh "$i" docker logs --timestamps "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank$i.log" 2>&1 || warn W_LOG "Could not save rank $i output."
+  wssh "$i" docker inspect "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank$i.json" 2>/dev/null || true
+done
 
 archive="$LOG_DIR/glm53-spark-$(date -u +%Y%m%dT%H%M%SZ)-$$.tar.gz"
 tar -czf "$archive.tmp" -C "$RUN_LOG_DIR" . || fail E_LOG 'Could not archive logs. Check LOG_DIR space and permissions; the stopped containers were retained.'
 mv -- "$archive.tmp" "$archive"
-(( here == 0 )) || docker rm "$CONTAINER_NAME" >/dev/null || fail E_STOP 'Logs were saved, but Docker could not remove rank 0.'
-(( there == 0 )) || wssh docker rm "$CONTAINER_NAME" >/dev/null 2>&1 \
-  || warn W_STOP "Logs were saved, but rank 1 on $(worker_host) could not be removed; remove it there with: docker rm $CONTAINER_NAME"
+[[ -z "${running[0]:-}" ]] || docker rm "$CONTAINER_NAME" >/dev/null || fail E_STOP 'Logs were saved, but Docker could not remove rank 0.'
+for i in $(configured_workers); do
+  [[ -n "${running[$i]:-}" ]] || continue
+  wssh "$i" docker rm "$CONTAINER_NAME" >/dev/null 2>&1 \
+    || warn W_STOP "Logs were saved, but rank $i on $(worker_host "$i") could not be removed; remove it there with: docker rm $CONTAINER_NAME"
+done
 # Raw logs are deleted only after a successful archive and only in a recipe-owned run directory.
 if [[ "$RUN_LOG_DIR" == "$LOG_DIR"/run-* && ! -L "$RUN_LOG_DIR" ]]; then
   rm -rf -- "$RUN_LOG_DIR"
@@ -116,6 +126,8 @@ archives = sorted(Path(sys.argv[1]).glob("glm53-spark-*.tar.gz"), key=lambda p: 
 for path in archives[int(sys.argv[2]):]:
     path.unlink()
 PY
-# The worker's env file can hold a key you exported, so it does not outlive the ranks.
-[[ -z "$WORKER" ]] || wssh rm -f "$WORKER_STATE_DIR/rank.env" >/dev/null 2>&1 || true
-log "Stopped both ranks. Logs saved to $archive (newest $LOG_KEEP kept)."
+# The workers' env file can hold a key you exported, so it does not outlive the ranks.
+for i in $(configured_workers); do
+  wssh "$i" rm -f "$WORKER_STATE_DIR/rank.env" >/dev/null 2>&1 || true
+done
+log "Stopped every rank. Logs saved to $archive (newest $LOG_KEEP kept)."

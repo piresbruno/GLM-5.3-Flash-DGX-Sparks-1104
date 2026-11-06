@@ -99,10 +99,47 @@ Prefill was tuned on 2026-11-02 (docs/speed/RESULTS.md): `ABSORB_MMA` is +8.0% w
 (one of ten answers wrong) and stays off; `q4` dense is rejected on quality; the cable is about 3% of a long prompt's
 time. At equal dense width the engine is at parity with the v1.0.7 build's prefill.
 
+## Three Sparks (experimental)
+
+`./start-tp3.sh` serves the same checkpoint as tensor parallel over **three** Sparks (`TP=3` with `./start.sh`'s
+options; `./stop.sh` stops every configured worker; `DRY_RUN=1` prints every rank's plan). The engine at this pin
+runs three ranks natively: the uneven splits are theirs to handle (attention heads 11/11/10, KDA heads 22/21/21 —
+tested in-tree, engine patch 0033; vocabulary and experts split in whole units, remainder to the lowest ranks), and
+the 2x recipe this fork comes from qualified TP=3 on three GB10s of this same kit family (its README
+"3 Sparks (experimental)" and `docs/TP3_QUALIFICATION_20261003.md`): prose decode 60.4 → 77.6 tok/s for one request
+and 108.8 → 146.2 for four against its two-Spark pair, prefill about the same. This fork's kernels are ahead of that
+ancestor's; measure your own numbers before trusting any of them.
+
+- **Cabling.** A triangle, one direct CX7 cable per pair, each cable its own subnet: both QSFP ports of a Spark are
+  used, each toward one peer, wired as a directed ring (a Spark's port 0 to the next Spark's port 1; a mirrored ring
+  leaves one pair NCCL cannot connect). A start refuses two ranks without a common subnet.
+- **What changes at TP=3.** `ROCE=off` (`start-tp3.sh` sets it): the engine's one-shot RDMA all-gathers are a
+  two-rank path, so NCCL carries every exchange, with `NCCL_CROSS_NIC=1`, `NCCL_IB_SUBNET_AWARE_ROUTING=1`, no P2P
+  or SHM transport, and every node's RoCE devices toward every peer in `NCCL_IB_HCA` (found by pairing each node's
+  up RoCE netdevs by subnet; a uniform RoCE v2 GID index is pinned, otherwise NCCL picks per device). NCCL's
+  bootstrap socket rides each node's default-route netdev, and the rendezvous (`NCCL_COMM_ID`) is `MASTER_ADDR` —
+  this Spark's LAN address, which every worker reaches (no one cable reaches both peers of a triangle). Set
+  `MASTER_ADDR` in `scripts/local.sh`; the automatic default takes the head's first resolved IPv4, which is a cable
+  address the other side of the triangle cannot route.
+- **Settings.** `WORKER` (rank 1) and `WORKER2` (rank 2), each with its own `FABRIC_PEER<i>` when needed,
+  `WORKER_WEIGHTS<i>`/`NFS_SERVER<i>` (default: rank 1's; an NFS export must allow every worker's link address).
+  Weights per rank drop from about 82 GiB to about 55; the KV pool is per rank (the latent cache is replicated, not
+  split), so the freed weights are what a bigger pool and cache come from — `CONTEXT=auto` sizes it from the
+  tightest of the three ranks' refusals, and rank 0 still carries the HTTP server and the vision tower, so keep its
+  `MEMORY_RESERVE_GIB`.
+- **The drafter at TP=3.** DFlash2 is world-generic but holds its full MLP width a rank past two ranks (engine patch
+  0102), and this fork's GB10 cost tables (patches 0096/0097) were measured at two-rank shard widths: bring the
+  third Spark up with `DRAFTER=none`, check the drafter's acceptance in the logs, then turn it back on.
+- **Verify at three ranks before serving** (the ancestor's ladder): drafted replies identical to undrafted ones,
+  concurrent token hashes identical to solo runs at the same world size, a long-context needle, whole tool calls —
+  and the numerics gate (the four-passage NLL and the greedy answers of `docs/speed/RESULTS.md`) with
+  `ABSORB_MMA=1`, because uneven splits change the reduction order.
+
 ## Requirements
 
 - **Two DGX Sparks** (GB10, 128 GB, CUDA 13 driver) cabled to each other on their ConnectX-7 ports, with IPv4
-  addresses on one subnet. One cable is two netdevs and two RDMA devices (the port's two PCIe links); both are used.
+  addresses on one subnet — three cabled as a triangle for TP=3 ([Three Sparks](#three-sparks-experimental)). One
+  cable is two netdevs and two RDMA devices (the port's two PCIe links); both are used.
 - Key-based ssh from this Spark to the worker; your login in `docker` on both; Docker with the NVIDIA Container
   Toolkit and BuildKit; `rdma-core` (without it every exchange stays on NCCL, more slowly).
 - `curl`, `python3`, `flock`, `tar`, `gzip`, `sha256sum`, `nvidia-smi`, `ssh`, `rsync`, `ip`, `awk`; `hf` for downloads.
@@ -121,9 +158,9 @@ time. At equal dense width the engine is at parity with the v1.0.7 build's prefi
    `/dflash2`, so their startup fingerprints agree.
 4. **The link**: the route to the worker gives the netdev, sysfs the port's RDMA devices and the RoCE v2 GID holding
    each side's IPv4; a second rail is probed with a full-size ping before use.
-5. **Launch**: rank 1 on the worker first, then rank 0 here, each PID 1 in its own container with `--network host
-   --ipc=host --device /dev/infiniband`; rank 0 serves the API and watches the follower (a rank that dies stops the
-   other).
+5. **Launch**: the workers' ranks first (rank 2 then rank 1 at TP=3), then rank 0 here, each PID 1 in its own
+   container with `--network host --ipc=host --device /dev/infiniband`; rank 0 serves the API and watches the
+   followers (a rank that dies stops the others).
 6. **Ready**: `/health`, then `/v1/models`, then a greedy smoke test.
 
 Every rank carries the recipe's `TF_*`/`TENSORFOLD_*`/`NCCL_*` settings; any other such variable you export reaches
@@ -183,19 +220,21 @@ Layered: `scripts/config.sh` defaults, then `.env`, then `scripts/local.sh` (tru
 variables. **The served pair's `local.sh`** sets `PORT=8888`, `PARALLEL=8`, `CONTEXT=auto`, `KV=fp8`, `DENSE=q8`,
 `HEAD=q8`, `ABSORB_MMA=1`, `HOST_CACHE_GIB=0`, `MEMORY_RESERVE_GIB=9.5`, `MODEL_SOURCE=local`, `WORKER_WEIGHTS=check`.
 
-### The pair
+### The Sparks
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `WORKER` | **required** | The second Spark's ssh target on the direct link, e.g. `zurih@10.0.34.4` |
-| `TP` | `2` | Two Sparks with `./start.sh` |
-| `FABRIC_PEER`, `FABRIC_SELF`, `NCCL_SOCKET_IFNAME`, `TF_ROCE_HCA`, `NCCL_IB_GID_INDEX` | auto | Found from the route to `WORKER`, the port's RDMA devices and its RoCE v2 GID table |
+| `WORKER2` | empty | Rank 2's ssh target at TP=3 (its own cable to this Spark, e.g. `piresbruno@10.100.116.2`) |
+| `TP` | `2` | Two Sparks with `./start.sh`; three with `./start-tp3.sh` (experimental; [Three Sparks](#three-sparks-experimental)) |
+| `MASTER_ADDR` | auto | The rendezvous address in `NCCL_COMM_ID`: at TP=2 this Spark's link address; at TP=3 the LAN address every worker reaches (the default takes this Spark's first resolved IPv4, which is a cable address — set it, as the kit's `local.sh` does) |
+| `FABRIC_PEER`, `FABRIC_SELF`, `NCCL_SOCKET_IFNAME`, `TF_ROCE_HCA`, `NCCL_IB_GID_INDEX` | auto | Found from the route to `WORKER`, the port's RDMA devices and its RoCE v2 GID table (`FABRIC_PEER2` the same for rank 2) |
 | `NCCL_CHANNELS` | `4` | `NCCL_MIN_NCHANNELS` and `NCCL_MAX_NCHANNELS` |
-| `ROCE`, `ROCE_MAX_KB` | `on`, `4096` | The engine's one-shot RDMA all-gathers, and the largest shard they carry; `off` puts everything on NCCL |
+| `ROCE`, `ROCE_MAX_KB` | `on`, `4096` | The engine's one-shot RDMA all-gathers, and the largest shard they carry; `off` puts everything on NCCL. The path is two-rank, so TP=3 requires `off` (`start-tp3.sh` sets it) |
 | `PORT`, `HOST`, `NCCL_PORT` | `8020`, `0.0.0.0`, `29583` | The API address; rank 0's bootstrap port on the link (the watch line uses the next one) |
-| `WORKER_WEIGHTS` | `rsync` | `rsync` the checkpoint over the link, `nfs` (the worker mounts it; `NFS_*` settings), or `check` (refuse unless present) |
-| `WORKER_MODEL_DIR`, `WORKER_DFLASH2_DIR`, `WORKER_CACHE_DIR` | the same paths | Where the worker keeps them; the home-based defaults re-root on the worker's own home when the two logins differ |
-| `SSH_OPTS` | `-o BatchMode=yes -o ConnectTimeout=10` | For every call to the worker |
+| `WORKER_WEIGHTS` | `rsync` | `rsync` the checkpoint over the link, `nfs` (the worker mounts it; `NFS_*` settings), or `check` (refuse unless present). `WORKER_WEIGHTS2`/`NFS_SERVER2` the same for rank 2 (default: rank 1's) |
+| `WORKER_MODEL_DIR`, `WORKER_DFLASH2_DIR`, `WORKER_CACHE_DIR` | the same paths | Where a worker keeps them; the home-based defaults re-root on the worker's own home when the two logins differ |
+| `SSH_OPTS` | `-o BatchMode=yes -o ConnectTimeout=10` | For every call to a worker |
 
 ### Weights and serving
 

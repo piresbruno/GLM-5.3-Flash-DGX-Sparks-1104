@@ -1,5 +1,18 @@
 # Changelog
 
+- **2026-11-06** -- three Sparks, experimental: `./start-tp3.sh` serves `TP=3` on a triangle of direct CX7 cables
+  (one per pair, both QSFP ports of a Spark used, each cable its own subnet). The recipe generalizes to a worker
+  list (`WORKER2`, `WORKER_WEIGHTS2`/`NFS_SERVER2`, `FABRIC_PEER2`): checks, the image ship, the weights, the
+  memory guard, the logs and `stop.sh` cover every rank, and the context fit takes the tightest of the three
+  ranks' refusals. Links past two ranks are paired by shared subnet over every node's inventory
+  (`scripts/nodes.sh`, from the 2x recipe's TP=3 machinery), NCCL runs with `NCCL_CROSS_NIC=1`,
+  `NCCL_IB_SUBNET_AWARE_ROUTING=1`, no P2P/SHM and each node's devices toward every peer; the rendezvous
+  (`NCCL_COMM_ID`) moves to `MASTER_ADDR`, the head's LAN address, since no one cable reaches both peers of a
+  triangle. `ROCE=off` is required and set by `start-tp3.sh`: the engine's one-shot RDMA all-gathers are a
+  two-rank path. The engine at this pin already runs the uneven TP=3 splits (attention 11/11/10, KDA 22/21/21,
+  tested in-tree as patch 0033); the drafter holds its full MLP width a rank past two ranks, so bring-up asks for
+  `DRAFTER=none` first. Measured on the ancestor 2x recipe's three GB10s: prose decode 60.4 → 77.6 tok/s for one
+  request and 108.8 → 146.2 for four, prefill about the same. `TP=2` behavior is unchanged.
 - **2026-11-06** -- engine patch 0108: `CACHE_FIRST=1` (`TF_PROMPT_CACHE_FIRST`), opt-in. The pool counted the room in
   whole windows before the prompt cache, so `PROMPT_CACHE_GIB` only capped the remainder (issue 7: crystal8194,
   tanchunsiong, unitea1992; issue 3). With it, the cache is set aside first and the streams share the pages left, one

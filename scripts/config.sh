@@ -46,12 +46,24 @@ TF_BIN="${TF_BIN:-/usr/local/bin/tensorfold-native}"
 CONTAINER_NAME="${CONTAINER_NAME:-glm53-spark}"  # never a DeepSeek recipe's container on these Sparks
 CONTAINER_USER="${CONTAINER_USER-$(id -u):$(id -g)}"   # empty or root: run the ranks as root
 
-# --- the two Sparks ---------------------------------------------------------------------------------------------------
-# This machine serves rank 0 and the HTTP API; WORKER (an ssh target, key-based, no password) runs rank 1.
-# Both ranks run the same image and the same flags; before the weights load they compare a fingerprint of their
-# settings, the checkpoint and the binary, and name the field that differs.
-TP="${TP:-2}"                                    # this recipe wires two Sparks; the engine also does TP=3 (unqualified here)
+# --- the Sparks -------------------------------------------------------------------------------------------------------
+# This machine serves rank 0 and the HTTP API; the workers (ssh targets, key-based, no password) run rank 1 and, at
+# TP=3, rank 2: WORKER and WORKER2. All ranks run the same image and the same flags; before the weights load they
+# compare a fingerprint of their settings, the checkpoint and the binary, and name the field that differs.
+TP="${TP:-2}"                                    # 2: ./start.sh (two Sparks); 3: ./start-tp3.sh, experimental
 WORKER="${WORKER:-}"                             # e.g. zurih@10.0.34.4 or spark4; set it in scripts/local.sh
+WORKER2="${WORKER2:-}"                           # rank 2 at TP=3, as WORKER; set it in scripts/local.sh
+# The rendezvous address (rank 0's, in NCCL_COMM_ID): at TP=2 this Spark's address on the link (FABRIC_SELF, found
+# by the link discovery); at TP>2 this node's LAN address (what its hostname resolves to), which every worker
+# reaches -- on a triangle no one CX7 port reaches both peers. MASTER_ADDR overrides it.
+_ma=""
+if [[ "$TP" != 2 ]]; then
+  # (|| true: a hostname that does not resolve fails getent, and under pipefail that ended the script silently)
+  _ma=$(getent ahostsv4 "$(hostname)" 2>/dev/null | awk '$1 !~ /^127\./ {print $1; exit}' || true)
+  [[ -n "$_ma" ]] || _ma=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+fi
+MASTER_ADDR="${MASTER_ADDR:-$_ma}"
+unset _ma
 # One multiplexed connection carries the many small calls to the worker (docker inspect, the memory samples): a new
 # ssh per call would cost a handshake each time and fill its auth log.
 SSH_OPTS="${SSH_OPTS:--o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPath=$HOME/.ssh/cm-glm53-%C -o ControlPersist=300}"
@@ -59,6 +71,7 @@ SSH_OPTS="${SSH_OPTS:--o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=aut
 # on it, the RoCE devices of that port (a Spark's one QSFP port reaches the GB10 over two PCIe links, so it shows up as
 # two netdevs and two RDMA devices; both are used) and the RoCE v2 GID index that holds each side's IPv4 address.
 FABRIC_PEER="${FABRIC_PEER:-}"                   # the worker's address on the link (auto)
+FABRIC_PEER2="${FABRIC_PEER2:-}"                 # rank 2's, as FABRIC_PEER (auto; only used at TP=3)
 FABRIC_SELF="${FABRIC_SELF:-}"                   # this Spark's address on the link (auto); rank 0's NCCL_COMM_ID address
 NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-}"     # this Spark's link netdev (auto); the worker's is found on the worker
 TF_ROCE_HCA="${TF_ROCE_HCA:-}"                   # RDMA devices for the link, comma separated, at most two (auto)
@@ -66,13 +79,15 @@ NCCL_IB_GID_INDEX="${NCCL_IB_GID_INDEX:-}"       # the RoCE v2 IPv4 GID index (a
 NCCL_CHANNELS="${NCCL_CHANNELS:-4}"              # NCCL_MIN_NCHANNELS and NCCL_MAX_NCHANNELS
 PORT="${PORT:-8020}"
 HOST="${HOST:-0.0.0.0}"
-NCCL_PORT="${NCCL_PORT:-29583}"                  # NCCL_COMM_ID=FABRIC_SELF:NCCL_PORT; the ranks' watch line uses NCCL_PORT+1
+NCCL_PORT="${NCCL_PORT:-29583}"                  # the rendezvous (NCCL_COMM_ID) port; the ranks' watch line uses NCCL_PORT+1
 SERVED_NAME="${SERVED_NAME:-GLM-5.3-Flash}"
 # ROCE=on: the engine carries the decode and verify all-gathers up to ROCE_MAX_KB as one-shot RDMA writes over the
 # Sparks' link (zig/src/cuda/roce.zig; 10.4 us a call at 4 KiB a rank against NCCL's 12.3, 17.4 against 51.5 at 64 KiB,
 # measured upstream on two GB10s over one ConnectX-7 cable). Larger collectives stay on NCCL, and the size alone
 # decides, so both ranks always take the same path. Same bytes in the same places as NCCL: the same bits.
 # off (TF_ROCE=0 on either rank): NCCL carries everything.
+# The one-shot path is two-rank by construction (the engine refuses it past two ranks): TP=3 requires ROCE=off, and
+# start-tp3.sh sets it, so every exchange there rides NCCL.
 ROCE="${ROCE:-on}"
 ROCE_MAX_KB="${ROCE_MAX_KB:-4096}"               # TF_ROCE_MAX_KB, the largest shard the RDMA region holds
 
@@ -89,7 +104,9 @@ ROCE_MAX_KB="${ROCE_MAX_KB:-4096}"               # TF_ROCE_MAX_KB, the largest s
 #                         what to add when it is missing.
 #   WORKER_WEIGHTS=check  refuse a start unless the worker already has them (nothing is copied or mounted).
 WORKER_WEIGHTS="${WORKER_WEIGHTS:-rsync}"
+WORKER_WEIGHTS2="${WORKER_WEIGHTS2:-}"           # rank 2's, as WORKER_WEIGHTS (empty: WORKER_WEIGHTS)
 NFS_SERVER="${NFS_SERVER:-}"                     # this Spark's address on the link as the worker reaches it (auto: FABRIC_SELF)
+NFS_SERVER2="${NFS_SERVER2:-}"                   # rank 2's, as NFS_SERVER (auto: rank 0's address on the rank-2 link)
 NFS_MODEL_VOLUME="${NFS_MODEL_VOLUME:-glm53-model}"      # the worker's Docker NFS volume for the checkpoint
 NFS_DFLASH2_VOLUME="${NFS_DFLASH2_VOLUME:-glm53-dflash2}"
 NFS_OPTS="${NFS_OPTS:-nfsvers=4.2,ro,nconnect=8,rsize=1048576,wsize=1048576,hard,timeo=600}"

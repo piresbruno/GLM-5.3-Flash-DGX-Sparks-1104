@@ -31,9 +31,10 @@ URL="http://$API_HOST:$PORT"
 # --- the context window ----------------------------------------------------------------------------------------------
 FIT_FILE="$STATE_DIR/context-fit.tsv"
 fit_key() {
-  printf '%s|' "$PATCHES_HASH" "$MODEL_DIR" "$WORKER" "$TP" "$PARALLEL" "$KV" "$KV_PAGES" "$DENSE" "$HEAD" "$VISION" "$VISION_MAX_IMAGES" \
-    "$DRAFTER" "$DRAFTER_BITS" "$MEMORY_RESERVE_GIB" "$PROMPT_CACHE_GIB" "$CACHE_FIRST" "$HOST_CACHE_GIB" "$ROCE" "$CONTEXT_MAX" "$SERVE_EXTRA_ARGS" \
-    | sha256sum | cut -c1-16
+  { printf '%s|' "$PATCHES_HASH" "$MODEL_DIR" "$WORKER" "$TP" "$PARALLEL" "$KV" "$KV_PAGES" "$DENSE" "$HEAD" "$VISION" "$VISION_MAX_IMAGES" \
+      "$DRAFTER" "$DRAFTER_BITS" "$MEMORY_RESERVE_GIB" "$PROMPT_CACHE_GIB" "$CACHE_FIRST" "$HOST_CACHE_GIB" "$ROCE" "$CONTEXT_MAX" "$SERVE_EXTRA_ARGS"
+    [[ "$TP" == 2 ]] || printf '%s|' "$WORKER2"
+  } | sha256sum | cut -c1-16
 }
 remembered_context() {
   [[ -f "$FIT_FILE" ]] || return 0
@@ -150,7 +151,8 @@ build_env_args() {
     -e CUDA_DEVICE_ORDER=PCI_BUS_ID -e "TENSORFOLD_MEMORY_RESERVE_GIB=$MEMORY_RESERVE_GIB"
     -e "TF_GLM_DENSE_BITS=$(bits "$DENSE")" -e "TF_GLM_HEAD_BITS=$(bits "$HEAD")" -e "TF_GLM_CLEAR_THINKING=$CLEAR_THINKING"
     -e "TF_KV_PAGES=$KV_PAGES" -e "TF_GLM_CE_EXCHANGE=$CE_EXCHANGE" -e "TF_GLM_ABSORB_MMA=$ABSORB_MMA" -e "TF_GLM_W8A8=$W8A8"
-    -e "TF_CUDA_DEVICE=0" -e "TF_GLM_WORLD=$TP" -e "NCCL_COMM_ID=$LINK_SELF:$NCCL_PORT"
+    -e "TF_CUDA_DEVICE=0" -e "TF_GLM_WORLD=$TP" \
+    -e "NCCL_COMM_ID=$([[ "$TP" == 2 ]] && echo "$LINK_SELF" || echo "$MASTER_ADDR"):$NCCL_PORT"
     -e "TF_ROCE=$([[ "$ROCE" == on ]] && echo 1 || echo 0)" -e "TF_ROCE_MAX_KB=$ROCE_MAX_KB"
     -e "TF_BIN=$TF_BIN" -e "TENSORFOLD_PREFILL_SHARE=$PREFILL_SHARE")
   [[ -z "$HOST_CACHE_GIB" ]] || ENV_ARGS+=(-e "TF_GLM_HOST_CACHE_GIB=$HOST_CACHE_GIB")
@@ -168,31 +170,43 @@ build_env_args() {
   done < <(compgen -e | LC_ALL=C sort)
 }
 
-# The worker's copy of the exported variables, as a root-readable-only env file; echoes its path, or nothing.
+# Worker i's copy of the exported variables, as a root-readable-only env file; echoes its path, or nothing.
 write_worker_env() {
+  local i=$1
   WORKER_ENV_FILE=''
   (( ${#PASS_ENV[@]} )) || return 0
   WORKER_ENV_FILE="$WORKER_STATE_DIR/rank.env"
   if [[ "$DRY_RUN" == 1 ]]; then
-    log "  (${#PASS_ENV[@]} exported variable(s) — ${PASS_ENV[*]} — are sent to $(worker_host) in $WORKER_ENV_FILE, values not shown)"
+    log "  (${#PASS_ENV[@]} exported variable(s) — ${PASS_ENV[*]} — are sent to $(worker_host "$i") in $WORKER_ENV_FILE, values not shown)"
     return 0
   fi
   local key
   { for key in "${PASS_ENV[@]}"; do printf '%s=%s\n' "$key" "${!key}"; done; } \
-    | wssh sh -c "umask 077; cat > $(printf '%q' "$WORKER_ENV_FILE")" \
-    || fail E_START "Could not place the environment file on $(worker_host)."
+    | wssh "$i" sh -c "umask 077; cat > $(printf '%q' "$WORKER_ENV_FILE")" \
+    || fail E_START "Could not place the environment file on $(worker_host "$i")."
 }
 
 # Rank r's own placement and link settings.
 rank_env_args() {
   local r=$1
   RANK_ENV=(-e "TF_GLM_RANK=$r")
-  if (( r == 0 )); then
-    RANK_ENV+=(-e "NCCL_SOCKET_IFNAME=$LINK_DEV" -e "NCCL_IB_HCA=$LINK_HCA" -e "NCCL_IB_GID_INDEX=$LINK_GID")
-    [[ "$ROCE" != on ]] || RANK_ENV+=(-e "TF_ROCE_HCA=$LINK_HCA")
+  if [[ "$TP" == 2 ]]; then
+    if (( r == 0 )); then
+      RANK_ENV+=(-e "NCCL_SOCKET_IFNAME=$LINK_DEV" -e "NCCL_IB_HCA=$LINK_HCA" -e "NCCL_IB_GID_INDEX=$LINK_GID")
+      [[ "$ROCE" != on ]] || RANK_ENV+=(-e "TF_ROCE_HCA=$LINK_HCA")
+    else
+      RANK_ENV+=(-e "NCCL_SOCKET_IFNAME=$WORKER_DEV" -e "NCCL_IB_HCA=$WORKER_HCA" -e "NCCL_IB_GID_INDEX=$WORKER_GID")
+      [[ "$ROCE" != on ]] || RANK_ENV+=(-e "TF_ROCE_HCA=$WORKER_HCA")
+    fi
   else
-    RANK_ENV+=(-e "NCCL_SOCKET_IFNAME=$WORKER_DEV" -e "NCCL_IB_HCA=$WORKER_HCA" -e "NCCL_IB_GID_INDEX=$WORKER_GID")
-    [[ "$ROCE" != on ]] || RANK_ENV+=(-e "TF_ROCE_HCA=$WORKER_HCA")
+    # TP>2: the node's default-route netdev carries NCCL's bootstrap socket (no one CX7 port reaches both peers of a
+    # triangle), its devices toward every peer carry the data, cross-NIC pairing and subnet-aware routing match the
+    # directed-ring cabling, and no P2P or SHM transport (one GPU a node). The GID index only when it is the same on
+    # all of the node's devices.
+    RANK_ENV+=(-e "NCCL_SOCKET_IFNAME=${NODE_DEV[$r]}" -e "NCCL_IB_HCA=${NODE_HCAS[$r]}"
+               -e "NCCL_CROSS_NIC=${NCCL_CROSS_NIC:-1}" -e "NCCL_IB_SUBNET_AWARE_ROUTING=${NCCL_IB_SUBNET_AWARE_ROUTING:-1}"
+               -e NCCL_P2P_DISABLE=1 -e NCCL_SHM_DISABLE=1)
+    [[ -z "${NODE_GID[$r]:-}" ]] || RANK_ENV+=(-e "NCCL_IB_GID_INDEX=${NODE_GID[$r]}")
   fi
   RANK_ENV+=(-e "NCCL_MIN_NCHANNELS=$NCCL_CHANNELS" -e "NCCL_MAX_NCHANNELS=$NCCL_CHANNELS")
 }
@@ -211,9 +225,10 @@ show_ranks() {
     if (( r == 0 )); then
       printf '  rank 0 here (%s), HTTP server and vision tower:\n    ' "$(hostname)"
     else
-      printf '  rank %s on %s (follows rank 0'"'"'s steps, binds no port):\n    ' "$r" "$(worker_host)"
+      printf '  rank %s on %s (follows rank 0'"'"'s steps, binds no port):\n    ' "$r" "$(worker_host "$r")"
     fi
-    shq env "TF_GLM_RANK=$r" "TF_GLM_WORLD=$TP" TF_CUDA_DEVICE=0 "NCCL_COMM_ID=$LINK_SELF:$NCCL_PORT" \
+    shq env "TF_GLM_RANK=$r" "TF_GLM_WORLD=$TP" TF_CUDA_DEVICE=0 \
+      "NCCL_COMM_ID=$([[ "$TP" == 2 ]] && echo "$LINK_SELF" || echo "$MASTER_ADDR"):$NCCL_PORT" \
       "$TF_BIN" serve /model "${SERVE_ARGS[@]}"
     printf '\n'
   done
@@ -221,11 +236,14 @@ show_ranks() {
 
 # --- logs ------------------------------------------------------------------------------------------------------------
 # Each rank is PID 1 in its own container, so its output is Docker's to keep: nothing wraps it and SIGTERM reaches the
-# engine itself. collect_logs copies both ranks' output into the run directory, for the fit parser and the archive.
+# engine itself. collect_logs copies every rank's output into the run directory, for the fit parser and the archive.
 collect_logs() {
   [[ -n "${RUN_LOG_DIR:-}" && -d "$RUN_LOG_DIR" ]] || return 0
+  local i
   docker logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.log" 2>&1 || true
-  wssh docker logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank1.log" 2>&1 || true
+  for i in $(worker_ids); do
+    wssh "$i" docker logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank$i.log" 2>&1 || true
+  done
 }
 
 # --- the memory guard ------------------------------------------------------------------------------------------------
@@ -235,7 +253,7 @@ collect_logs() {
 start_memguard() {
   [[ "$MEMGUARD" == 1 ]] || return 0
   if [[ "$DRY_RUN" == 1 ]]; then
-    log "Memory guard: sample MemAvailable (plus parked pages) on both Sparks every ${MEMGUARD_INTERVAL_S} s and run"
+    log "Memory guard: sample MemAvailable (plus parked pages) on every Spark every ${MEMGUARD_INTERVAL_S} s and run"
     log "./stop.sh when one stays under ${MEMGUARD_FLOOR_GIB} GiB for ${MEMGUARD_HOLD_S} s."
     return 0
   fi
@@ -243,32 +261,38 @@ start_memguard() {
   # stdin, stdout or stderr. Holding them kept `ssh spark './start.sh'` from returning after LIVE (issue 7); its one
   # message goes to memguard.log in the run directory.
   ( exec 8>&-                     # never hold start.sh's lock
-    under_here=0; under_there=0; tick=0; there=''
-    # The worker's figure is taken about every 10 s (it costs an ssh round trip); this Spark's at every tick.
+    guard_stop() {
+      printf '%s [memguard] %s: %s GiB available, under the %s GiB floor for %s s; stopping the server\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$MEMGUARD_FLOOR_GIB" "$MEMGUARD_HOLD_S"
+      MEMGUARD=0 "$REPO_ROOT/stop.sh" 2>&1 || true
+      exit 0
+    }
+    tick=0 i who
+    declare -A under=() low=()
+    # Each worker's figure is taken about every 10 s (it costs an ssh round trip); this Spark's at every tick.
     every=$(( 10 / MEMGUARD_INTERVAL_S )); (( every > 0 )) || every=1
     while sleep "$MEMGUARD_INTERVAL_S"; do
       [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]] || exit 0
-      here=$(mem_avail_gb | awk '{print $1}')
-      if (( tick % every == 0 )); then there=$(worker_avail_gib || true); fi
-      tick=$(( tick + 1 ))
-      if [[ -n "$here" ]] && ! at_least "$here" "$MEMGUARD_FLOOR_GIB"; then
-        under_here=$(( under_here + MEMGUARD_INTERVAL_S ))
-      else under_here=0; fi
-      if [[ -n "$there" ]] && ! at_least "$there" "$MEMGUARD_FLOOR_GIB"; then
-        under_there=$(( under_there + MEMGUARD_INTERVAL_S ))
-      else under_there=0; fi
-      # A worker sample is only as fresh as `every` ticks, so its hold is reached a sample at a time.
-      if (( under_here >= MEMGUARD_HOLD_S )) || (( under_there >= MEMGUARD_HOLD_S )); then
-        who=$(hostname); low=$here
-        (( under_there < MEMGUARD_HOLD_S )) || { who=$(worker_host); low=$there; }
-        printf '%s [memguard] %s: %s GiB available, under the %s GiB floor for %s s; stopping the server\n' \
-          "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$who" "$low" "$MEMGUARD_FLOOR_GIB" "$MEMGUARD_HOLD_S"
-        MEMGUARD=0 "$REPO_ROOT/stop.sh" 2>&1 || true
-        exit 0
+      low[0]=$(mem_avail_gb | awk '{print $1}')
+      if (( tick % every == 0 )); then
+        for i in $(worker_ids); do low[$i]=$(worker_avail_gib "$i" || true); done
       fi
+      tick=$(( tick + 1 ))
+      for i in 0 $(worker_ids); do
+        if [[ -n "${low[$i]:-}" ]] && ! at_least "${low[$i]}" "$MEMGUARD_FLOOR_GIB"; then
+          under[$i]=$(( ${under[$i]:-0} + MEMGUARD_INTERVAL_S ))
+        else
+          under[$i]=0
+        fi
+        if (( ${under[$i]:-0} >= MEMGUARD_HOLD_S )); then
+          who="rank 0 here ($(hostname))"
+          (( i == 0 )) || who="rank $i on $(worker_host "$i")"
+          guard_stop "$who" "${low[$i]}"
+        fi
+      done
     done ) </dev/null >> "$RUN_LOG_DIR/memguard.log" 2>&1 &
   MEMGUARD_PID=$!
-  log "[I_MEMGUARD] Watching both Sparks: a stop below ${MEMGUARD_FLOOR_GIB} GiB held ${MEMGUARD_HOLD_S} s (pid $MEMGUARD_PID, its log $RUN_LOG_DIR/memguard.log; MEMGUARD=0 turns it off)."
+  log "[I_MEMGUARD] Watching every Spark: a stop below ${MEMGUARD_FLOOR_GIB} GiB held ${MEMGUARD_HOLD_S} s (pid $MEMGUARD_PID, its log $RUN_LOG_DIR/memguard.log; MEMGUARD=0 turns it off)."
 }
 stop_memguard() { [[ -z "${MEMGUARD_PID:-}" ]] || { kill "$MEMGUARD_PID" 2>/dev/null || true; wait "$MEMGUARD_PID" 2>/dev/null || true; }; }
 
@@ -282,63 +306,71 @@ api_curl() {
 }
 
 # --- launch ----------------------------------------------------------------------------------------------------------
-# Rank 1 on the worker first: it retries its line to rank 0 for up to 300 s. Then rank 0 here, which serves the API.
+# Ranks TP-1 .. 1 on their workers first: each retries its line to rank 0 for up to 300 s. Then rank 0 here, which
+# serves the API.
 launch() {
-  local ctx=$1
-  local -a user_args=() worker_user_args=() mounts=() cmd=() wcmd=()
-  local worker_ug='' unwritable
+  local ctx=$1 i worker_ug unwritable
+  local -a user_args=() worker_user_args=() mounts=() cmd=()
   build_serve_args "$ctx"
   build_env_args
   [[ -z "$CONTAINER_USER" ]] || user_args=(--user "$CONTAINER_USER")
-  worker_user_args=("${user_args[@]}")
-  # The worker's own login when CONTAINER_USER is this Spark's (the default, or set to the same value): the two logins
-  # can have different ids, and rank 1 writes to a state folder its own login owns. Root or another
-  # UID:GID crosses as given.
-  if [[ "$CONTAINER_USER" == "$(id -u):$(id -g)" ]]; then
-    worker_ug=$(wssh sh -c 'printf "%s:%s\n" "$(id -u)" "$(id -g)"') && [[ "$worker_ug" =~ ^[0-9]+:[0-9]+$ ]] \
-      || fail E_WORKER "Could not read the login's ids on $(worker_host)."
-    worker_user_args=(--user "$worker_ug")
-  fi
   RUN_LOG_DIR="$LOG_DIR/run-$(date -u +%Y%m%dT%H%M%SZ)-$$-$ATTEMPT"
   log "Ranks:"
   show_ranks
   if [[ "$DRY_RUN" != 1 ]]; then
     mkdir -p "$RUN_LOG_DIR" "$CACHE_DIR/home"
     ln -sfn -- "$RUN_LOG_DIR" "$LOG_DIR/current"
-    wssh mkdir -p "$WORKER_CACHE_DIR/home" "$WORKER_STATE_DIR" \
-      || fail E_START "Could not create $WORKER_CACHE_DIR on $(worker_host). It defaults to this Spark's home; when the logins differ, set WORKER_CACHE_DIR to a path under $(worker_host)'s own home in local.sh."
-    # With different ids, a folder an earlier rank made in its HOME under this Spark's ids stops rank 1 with only AccessDenied.
-    if [[ -n "$worker_ug" && "$worker_ug" != "$CONTAINER_USER" ]]; then
-      unwritable=$(wssh find "$WORKER_CACHE_DIR/home" -type d ! -writable -print -quit 2>/dev/null) || true
-      [[ -z "$unwritable" ]] || fail E_WORKER "$unwritable on $(worker_host) is not writable by the login rank 1 runs as ($worker_ug). Give $WORKER_CACHE_DIR/home to that login: sudo chown -R $worker_ug $WORKER_CACHE_DIR/home"
-    fi
-    [[ -z "$TEMPLATE_FILE" ]] || wssh tee "$WORKER_TEMPLATE" < "$TEMPLATE_FILE" >/dev/null \
-      || fail E_START "Could not place the chat template on $(worker_host)."
   fi
-
-  # rank 1 on the worker
-  rank_env_args 1
-  write_worker_env
-  # Only the -e NAME=VALUE pairs cross as they are; the bare -e NAME ones become the env file above.
+  # Only the -e NAME=VALUE pairs cross as they are; the bare -e NAME ones become the env file below.
   local -a worker_env=()
   local a
   for a in "${ENV_ARGS[@]}"; do
     if [[ "$a" == -e ]]; then continue; fi
     [[ "$a" == *=* ]] && worker_env+=(-e "$a")
   done
-  [[ -z "$WORKER_ENV_FILE" ]] || worker_env+=(--env-file "$WORKER_ENV_FILE")
-  wcmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
-    --init --restart=no "${RUN_ARGS[@]}" "${worker_user_args[@]}" "${worker_env[@]}" "${RANK_ENV[@]}"
-    "${WORKER_MOUNTS[@]}" -v "$WORKER_CACHE_DIR:/state")
-  [[ -z "$TEMPLATE_FILE" ]] || wcmd+=(-v "$WORKER_TEMPLATE:/templates/chat_template.jinja:ro")
-  wcmd+=(--entrypoint "$TF_BIN" "$IMAGE" serve /model "${SERVE_ARGS[@]}")
-  if [[ "$DRY_RUN" == 1 ]]; then
-    log "On $(worker_host), over ssh:"
-    plan "${wcmd[@]}"
-  else
-    wssh "${wcmd[@]}" >/dev/null || fail E_START "Could not start rank 1 on $(worker_host). Check its Docker and the image."
-    log "Started rank 1 on $(worker_host)."
-  fi
+  for i in $(worker_ids); do
+    # The worker's own login when CONTAINER_USER is this Spark's (the default, or set to the same value): the logins
+    # can have different ids, and a rank writes to a state folder its own login owns. Root or another UID:GID
+    # crosses as given.
+    worker_user_args=("${user_args[@]}")
+    if [[ "$CONTAINER_USER" == "$(id -u):$(id -g)" ]]; then
+      if worker_ug=$(wssh "$i" sh -c 'printf "%s:%s\n" "$(id -u)" "$(id -g)"' 2>/dev/null) && [[ "$worker_ug" =~ ^[0-9]+:[0-9]+$ ]]; then
+        worker_user_args=(--user "$worker_ug")
+      elif [[ "$DRY_RUN" != 1 ]]; then
+        fail E_WORKER "Could not read the login's ids on $(worker_host "$i")."
+      fi
+    fi
+    if [[ "$DRY_RUN" != 1 ]]; then
+      wssh "$i" mkdir -p "$WORKER_CACHE_DIR/home" "$WORKER_STATE_DIR" \
+        || fail E_START "Could not create $WORKER_CACHE_DIR on $(worker_host "$i"). It defaults to this Spark's home; when the logins differ, set WORKER_CACHE_DIR to a path under $(worker_host "$i")'s own home in local.sh."
+      # With different ids, a folder an earlier rank made in its HOME under this Spark's ids stops the rank with
+      # only AccessDenied.
+      if [[ -n "$worker_ug" && "$worker_ug" != "$CONTAINER_USER" ]]; then
+        unwritable=$(wssh "$i" find "$WORKER_CACHE_DIR/home" -type d ! -writable -print -quit 2>/dev/null) || true
+        [[ -z "$unwritable" ]] || fail E_WORKER "$unwritable on $(worker_host "$i") is not writable by the login rank $i runs as ($worker_ug). Give $WORKER_CACHE_DIR/home to that login: sudo chown -R $worker_ug $WORKER_CACHE_DIR/home"
+      fi
+      [[ -z "$TEMPLATE_FILE" ]] || wssh "$i" tee "$WORKER_TEMPLATE" < "$TEMPLATE_FILE" >/dev/null \
+        || fail E_START "Could not place the chat template on $(worker_host "$i")."
+    fi
+    # rank $i on the worker
+    rank_env_args "$i"
+    write_worker_env "$i"
+    local -a rank_env=("${worker_env[@]}")
+    [[ -z "$WORKER_ENV_FILE" ]] || rank_env+=(--env-file "$WORKER_ENV_FILE")
+    worker_mount_args "$i"
+    local -a wcmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
+      --init --restart=no "${RUN_ARGS[@]}" "${worker_user_args[@]}" "${rank_env[@]}" "${RANK_ENV[@]}"
+      "${WORKER_MOUNTS[@]}" -v "$WORKER_CACHE_DIR:/state")
+    [[ -z "$TEMPLATE_FILE" ]] || wcmd+=(-v "$WORKER_TEMPLATE:/templates/chat_template.jinja:ro")
+    wcmd+=(--entrypoint "$TF_BIN" "$IMAGE" serve /model "${SERVE_ARGS[@]}")
+    if [[ "$DRY_RUN" == 1 ]]; then
+      log "On $(worker_host "$i"), over ssh:"
+      plan "${wcmd[@]}"
+    else
+      wssh "$i" "${wcmd[@]}" >/dev/null || fail E_START "Could not start rank $i on $(worker_host "$i"). Check its Docker and the image."
+      log "Started rank $i on $(worker_host "$i")."
+    fi
+  done
 
   # rank 0 here
   rank_env_args 0
@@ -366,7 +398,7 @@ stop_both() {
 stop_follower() { kill "${log_follower:-}" 2>/dev/null || true; wait "${log_follower:-}" 2>/dev/null || true; trap - EXIT; }
 # 0 once /health answers (rank 0 listens only after every rank loaded and agreed); 1 when a container stopped.
 wait_ready() {
-  local started=$SECONDS heartbeat=$SECONDS
+  local started=$SECONDS heartbeat=$SECONDS i
   docker logs --follow --tail 5 "$CONTAINER_NAME" 8>&- & # closes fd 8: a follower left behind must not hold start.lock
   log_follower=$!
   trap stop_follower EXIT
@@ -374,12 +406,16 @@ wait_ready() {
     if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" != true ]]; then
       stop_follower; return 1
     fi
-    # The worker is asked every sixth turn (about 30 s): rank 0 stops by itself when its follower goes, so this only
-    # has to notice a rank 1 that never came up at all.
-    if (( (SECONDS - started) % 30 < 5 )) && ! wssh docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -qx true; then
-      stop_follower
-      warn W_RANK "Rank 1 on $(worker_host) is no longer running."
-      return 1
+    # Each worker is asked every sixth turn (about 30 s): rank 0 stops by itself when its followers go, so this only
+    # has to notice a rank that never came up at all.
+    if (( (SECONDS - started) % 30 < 5 )); then
+      for i in $(worker_ids); do
+        if ! wssh "$i" docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -qx true; then
+          stop_follower
+          warn W_RANK "Rank $i on $(worker_host "$i") is no longer running."
+          return 1
+        fi
+      done
     fi
     if (( SECONDS - started >= WAIT_TIMEOUT )); then
       stop_follower
@@ -419,11 +455,11 @@ PY
 
 finish_start() {
   if [[ "$DRY_RUN" == 1 ]]; then
-    log "Poll every 5 s for up to $WAIT_TIMEOUT s (rank 0 listens once both ranks have loaded and agreed):"
+    log "Poll every 5 s for up to $WAIT_TIMEOUT s (rank 0 listens once every rank has loaded and agreed):"
     plan curl --fail --silent --max-time 5 "$URL/health"
     if [[ "$CONTEXT_RETRY" == 1 ]]; then
-      log "If a rank exits first and its log holds the engine's memory refusal (streams' caches vs room left), both"
-      log "containers stop and the pair starts once more with the window the figures allow (x$CONTEXT_FIT_MARGIN)."
+      log "If a rank exits first and its log holds the engine's memory refusal (streams' caches vs room left), every"
+      log "container stops and the group starts once more with the window the figures allow (x$CONTEXT_FIT_MARGIN)."
     fi
     [[ -z "${TENSORFOLD_API_KEY:-}" ]] || log '  (requests below carry Authorization: Bearer from TENSORFOLD_API_KEY; not shown)'
     plan curl --fail --silent --max-time 10 "$URL/v1/models"
@@ -460,15 +496,18 @@ PY
   live_message
 }
 
-banner
-printf '\n%s\n%s at once | context %s (%s)\n%s dense, %s head, %s KV | %s drafts | vision %s | reserve %s GiB | port %s\nrank 0 here, rank 1 on %s | RoCE %s\n' \
-  "$MODEL_DESC" "$PARALLEL" "$CTX" "$CTX_NOTE" "$DENSE" "$HEAD" "$KV$([[ "$KV_PAGES" != on ]] || echo ' (one shared page pool; context = one request'"'"'s cap)')" \
-  "$DRAFTER" "$VISION" "$MEMORY_RESERVE_GIB" "$PORT" "$(worker_host)" "$ROCE"
+workers_list() { local i out=""; for i in $(worker_ids); do out+="${out:+ and }$(worker_host "$i")"; done; printf '%s' "$out"; }
+ranks_note() { local i out=""; for i in $(worker_ids); do out+="${out:+, }rank $i on $(worker_host "$i")"; done; printf '%s' "$out"; }
 
-step 1 'Check both Sparks: Linux aarch64, Docker, the NVIDIA runtime, memory, disk and ports'
+banner
+printf '\n%s\n%s at once | context %s (%s)\n%s dense, %s head, %s KV | %s drafts | vision %s | reserve %s GiB | port %s\nrank 0 here; %s | RoCE %s\n' \
+  "$MODEL_DESC" "$PARALLEL" "$CTX" "$CTX_NOTE" "$DENSE" "$HEAD" "$KV$([[ "$KV_PAGES" != on ]] || echo ' (one shared page pool; context = one request'"'"'s cap)')" \
+  "$DRAFTER" "$VISION" "$MEMORY_RESERVE_GIB" "$PORT" "$(ranks_note)" "$ROCE"
+
+step 1 "Check every Spark: Linux aarch64, Docker, the NVIDIA runtime, memory, disk and ports"
 if [[ "$DRY_RUN" == 1 ]]; then
-  log '[I_DRY_RUN] Plan only: nothing is built, started, downloaded, sent or changed. The link below is probed read-only.'
-  log "Check Linux aarch64, docker group access and the NVIDIA runtime here and on $(worker_host) over ssh; a GB10 on each;"
+  log '[I_DRY_RUN] Plan only: nothing is built, started, downloaded, sent or changed. The links below are probed read-only.'
+  log "Check Linux aarch64, docker group access and the NVIDIA runtime here and on $(workers_list) over ssh; a GB10 on each;"
   log "$MIN_AVAIL_GIB GiB available on each (MemAvailable plus parked pages, as the engine counts it); disk for what is missing;"
   log "port $PORT on $HOST and $NCCL_PORT-$((NCCL_PORT + 1)) on this Spark's link address. Refuse if another start or stop holds $STATE_DIR/start.lock."
   if [[ "$MODE" == restart ]]; then DRY_RUN=1 "$REPO_ROOT/stop.sh"; fi
@@ -484,13 +523,18 @@ else
     RUN_LOG_DIR=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/logs"}}{{.Source}}{{end}}{{end}}' "$CONTAINER_NAME")
     [[ -n "$RUN_LOG_DIR" && -d "$RUN_LOG_DIR" ]] || RUN_LOG_DIR=$(readlink -f "$LOG_DIR/current" 2>/dev/null || true)
     [[ -d "$RUN_LOG_DIR" ]] || fail E_LOG 'The running container has no accessible log directory. Inspect its mounts.'
-    detect_link
+    detect_links
     wait_ready || { show_failure; fail E_START "A rank exited. Inspect $LOG_DIR/current/rank*.log; ./stop.sh archives them."; }
     finish_start
     exit 0
   fi
   # Settings are validated before an existing server is stopped; its logs are archived first.
-  if docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 || wssh docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+  needs_stop=0
+  docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 && needs_stop=1
+  for i in $(worker_ids); do
+    wssh "$i" docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 && needs_stop=1
+  done
+  if (( needs_stop )); then
     GLM_STOP_LOCK_HELD=1 "$REPO_ROOT/stop.sh"
   fi
   check_gpu
@@ -510,19 +554,19 @@ fi
 
 check_weights_access
 
-step 2 "Build the TensorFold native image with $PATCH_COUNT engine patches for sm_$SM, and send it to $(worker_host)"
+step 2 "Build the TensorFold native image with $PATCH_COUNT engine patches for sm_$SM, and send it to $(workers_list)"
 prepare_image
-ship_image
+for i in $(worker_ids); do ship_image "$i"; done
 
-step 3 'Download or check the checkpoint and the drafter weights on both Sparks'
+step 3 'Download or check the checkpoint and the drafter weights on every Spark'
 prepare_weights
 model_overlay
 
-step 4 "Find the link between the Sparks and the RDMA devices it runs on"
+step 4 "Find the links between the Sparks and the RDMA devices they run on"
 check_link
-prepare_worker_weights
+for i in $(worker_ids); do prepare_worker_weights "$i"; done
 
-step 5 "Start rank 1 on $(worker_host), then rank 0 here"
+step 5 "Start the workers' ranks, then rank 0 here"
 ATTEMPT=1
 launch "$CTX"
 

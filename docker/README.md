@@ -94,8 +94,9 @@ names `bin/tensorfold`.
   hides the peer GPU, NCCL cannot use P2P between the processes. Use `--ipc=host` (NCCL's shared memory and CUDA IPC
   between rank processes) and `--ulimit memlock=-1`. If the ranks run in separate containers, add `--network host` so
   `NCCL_COMM_ID` reaches 127.0.0.1.
-- Ranks: `TF_GLM_RANK=<r> TF_GLM_WORLD=2 NCCL_COMM_ID=127.0.0.1:<port>`, and the same `serve` arguments on every rank.
-  Rank 0 serves HTTP. Each rank also holds a TCP line to rank 0 on `<port>+1`.
+- Ranks: `TF_GLM_RANK=<r> TF_GLM_WORLD=<world> NCCL_COMM_ID=127.0.0.1:<port>`, and the same `serve` arguments on
+  every rank; a GLM world holds at most 16 ranks, and two and three are the ones this recipe serves (the uneven
+  TP=3 splits are tested in-tree). Rank 0 serves HTTP. Each rank also holds a TCP line to rank 0 on `<port>+1`.
 - Memory: `TENSORFOLD_MEMORY_RESERVE_GIB` sets the floor (at least 2 GiB). `TENSORFOLD_CUDA_MEMORY_LIMIT_GB` caps
   the grant.
 - No `LD_LIBRARY_PATH` or kernel path is needed. Leave `TENSORFOLD_CUDA_KERNELS` unset. Mount the model directory,

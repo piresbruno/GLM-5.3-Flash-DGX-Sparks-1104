@@ -75,10 +75,10 @@ validate_config() {
     || fail E_CONFIG 'CACHE_FIRST=1 sets PROMPT_CACHE_GIB aside first: set PROMPT_CACHE_GIB to the GiB to keep (1 or more).'
   [[ "$WITH_VIDEO" =~ ^[01]$ ]] || fail E_CONFIG 'WITH_VIDEO must be 0 or 1.'
   [[ "$CONFIG_OVERLAY" =~ ^(auto|0)$ ]] || fail E_CONFIG 'CONFIG_OVERLAY must be auto or 0.'
-  [[ "$TP" == 2 ]] || fail E_CONFIG "TP=$TP: ./start.sh wires two Sparks."
-  [[ -n "$WORKER" ]] || fail E_CONFIG 'WORKER is empty: set it to the second Spark'"'"'s ssh target (e.g. WORKER=zurih@10.0.34.4) in scripts/local.sh.'
-  [[ "$WORKER" =~ ^[A-Za-z0-9_.@:-]+$ ]] || fail E_CONFIG 'WORKER must be an ssh target such as user@host, with no spaces.'
-  for key in FABRIC_PEER FABRIC_SELF NFS_SERVER; do
+  check_workers
+  [[ "$TP" == 2 || "$ROCE" == off ]] || fail E_CONFIG "ROCE=on serves the engine's two-rank RoCE path; at TP=$TP set ROCE=off (./start-tp3.sh does), so every exchange rides NCCL."
+  [[ "$TP" == 2 || -n "$MASTER_ADDR" ]] || fail E_CONFIG "TP=$TP needs MASTER_ADDR: set it to an address of this node every worker reaches (its LAN address) in scripts/local.sh."
+  for key in FABRIC_PEER FABRIC_PEER2 FABRIC_SELF NFS_SERVER NFS_SERVER2; do
     [[ -z "${!key}" || "${!key}" =~ ^[A-Za-z0-9.:_-]+$ ]] || fail E_CONFIG "$key must be an address or host name."
   done
   [[ -z "$TF_ROCE_HCA" || "$TF_ROCE_HCA" =~ ^[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*$ ]] || fail E_CONFIG 'TF_ROCE_HCA must be comma-separated RDMA device names.'
@@ -134,14 +134,14 @@ image_ready() { [[ "$(docker image inspect -f '{{index .Config.Labels "tf.patche
 
 # Docker can hand a container the GPU. Two mechanisms are in the field and both are fine: an `nvidia` runtime
 # registered with the daemon, or the NVIDIA Container Toolkit's prestart hook, which `--gpus` uses with plain runc --
-# what DGX OS ships on a Spark, where `docker info` lists no nvidia runtime at all. Pass "worker" to check the worker.
+# what DGX OS ships on a Spark, where `docker info` lists no nvidia runtime at all. Pass a worker index to check there.
 nvidia_docker_ready() {
-  local where=${1:-} runtimes
-  if [[ "$where" == worker ]]; then
-    runtimes=$(wssh docker info --format '{{json .Runtimes}}' 2>/dev/null || true)
+  local i=${1:-} runtimes
+  if [[ -n "$i" ]]; then
+    runtimes=$(wssh "$i" docker info --format '{{json .Runtimes}}' 2>/dev/null || true)
     [[ "$runtimes" != *'"nvidia"'* ]] || return 0
-    wssh test -x /usr/bin/nvidia-container-runtime-hook >/dev/null 2>&1 && return 0
-    wssh test -x /usr/bin/nvidia-ctk >/dev/null 2>&1 && return 0
+    wssh "$i" test -x /usr/bin/nvidia-container-runtime-hook >/dev/null 2>&1 && return 0
+    wssh "$i" test -x /usr/bin/nvidia-ctk >/dev/null 2>&1 && return 0
     return 1
   fi
   runtimes=$(docker info --format '{{json .Runtimes}}' 2>/dev/null || true)
@@ -163,14 +163,16 @@ check_platform() {
   fi
   nvidia_docker_ready '' || fail E_NVIDIA_RUNTIME 'Docker cannot give a container the GPU: no nvidia runtime registered and no NVIDIA Container Toolkit hook (nvidia-container-runtime-hook / nvidia-ctk). Install NVIDIA Container Toolkit.'
   log '[I_PLATFORM] Linux aarch64, Docker access and GPU passthrough are ready.'
-  worker_reachable || fail E_WORKER "Cannot reach $WORKER over ssh with $SSH_OPTS. Set up key-based login (ssh-copy-id) and check WORKER."
-  local wname wmachine
-  wmachine=$(wssh uname -m 2>/dev/null || true)
-  [[ "$wmachine" == aarch64 ]] || fail E_WORKER "$(worker_host) reports $wmachine, not aarch64: both ranks run the same aarch64 image."
-  wssh docker info >/dev/null 2>&1 || fail E_WORKER "$(worker_host) cannot talk to Docker (is your login there in the docker group?)."
-  nvidia_docker_ready worker || fail E_WORKER "$(worker_host) cannot give a container the GPU: no nvidia runtime registered and no NVIDIA Container Toolkit hook. Install NVIDIA Container Toolkit there."
-  wname=$(wssh hostname 2>/dev/null || echo "$(worker_host)")
-  log "[I_WORKER] $wname reachable over ssh, aarch64, Docker with the NVIDIA runtime."
+  local i wname wmachine
+  for i in $(worker_ids); do
+    worker_reachable "$i" || fail E_WORKER "Cannot reach $(worker_target "$i") over ssh with $SSH_OPTS. Set up key-based login (ssh-copy-id) and check $(wvar WORKER "$i")."
+    wmachine=$(wssh "$i" uname -m 2>/dev/null || true)
+    [[ "$wmachine" == aarch64 ]] || fail E_WORKER "$(worker_host "$i") reports $wmachine, not aarch64: every rank runs the same aarch64 image."
+    wssh "$i" docker info >/dev/null 2>&1 || fail E_WORKER "$(worker_host "$i") cannot talk to Docker (is your login there in the docker group?)."
+    nvidia_docker_ready "$i" || fail E_WORKER "$(worker_host "$i") cannot give a container the GPU: no nvidia runtime registered and no NVIDIA Container Toolkit hook. Install NVIDIA Container Toolkit there."
+    wname=$(wssh "$i" hostname 2>/dev/null || echo "$(worker_host "$i")")
+    log "[I_WORKER] rank $i on $wname: reachable over ssh, aarch64, Docker with the NVIDIA runtime."
+  done
   worker_home_defaults
 }
 
@@ -179,7 +181,7 @@ check_platform() {
 # untouched defaults under the login that runs there. An explicit WORKER_CACHE_DIR, DATA_DIR or CACHE_DIR wins.
 worker_home_defaults() {
   local whome old=$WORKER_CACHE_DIR
-  whome=$(wsh 'printf "%s\n" "${HOME:-}"' 2>/dev/null) || return 0
+  whome=$(wsh 1 'printf "%s\n" "${HOME:-}"' 2>/dev/null) || return 0
   [[ -n "$whome" && "$whome" != "$HOME" ]] || return 0
   [[ "$DATA_DIR" == "${XDG_CACHE_HOME:-$HOME/.cache}/aevonix-glm53" && "$CACHE_DIR" == "$DATA_DIR/zig-home" \
     && "$WORKER_CACHE_DIR" == "$CACHE_DIR" && "$WORKER_CACHE_DIR" == "$HOME"/* ]] || return 0
@@ -193,14 +195,16 @@ worker_home_defaults() {
 # compute apps -- the GPU's memory *is* the host's -- so there is nothing to check on the device side beyond that a
 # GB10 is there and the driver answers. What another workload holds shows up in check_memory instead.
 check_gpu() {
-  local names wnames
+  local i names wnames
   names=$(nvidia-smi -L 2>/dev/null) || fail E_GPU 'Cannot list GPUs. Check the driver.'
   [[ "$(grep -c '^GPU' <<< "$names")" == 1 ]] || warn W_GPU "This Spark lists $(grep -c '^GPU' <<< "$names") GPUs; rank 0 opens the first."
   grep -q 'GB10' <<< "$names" || warn W_GPU "This Spark's GPU is not a GB10: $(head -1 <<< "$names")."
   log "[I_GPU] rank 0: $(sed -n '1s/ (UUID.*//p' <<< "$names")."
-  wnames=$(wssh nvidia-smi -L 2>/dev/null) || fail E_GPU "Cannot list GPUs on $(worker_host). Check its driver."
-  grep -q 'GB10' <<< "$wnames" || warn W_GPU "$(worker_host)'s GPU is not a GB10: $(head -1 <<< "$wnames")."
-  log "[I_GPU] rank 1: $(sed -n '1s/ (UUID.*//p' <<< "$wnames") on $(worker_host)."
+  for i in $(worker_ids); do
+    wnames=$(wssh "$i" nvidia-smi -L 2>/dev/null) || fail E_GPU "Cannot list GPUs on $(worker_host "$i"). Check its driver."
+    grep -q 'GB10' <<< "$wnames" || warn W_GPU "$(worker_host "$i")'s GPU is not a GB10: $(head -1 <<< "$wnames")."
+    log "[I_GPU] rank $i: $(sed -n '1s/ (UUID.*//p' <<< "$wnames") on $(worker_host "$i")."
+  done
 }
 
 # Each selected GPU needs MIN_GPU_FREE_MIB free and less than MAX_GPU_USED_MIB in use. A desktop's own programs
@@ -225,21 +229,23 @@ check_gpus() {
 # (scripts/memavail.sh). The model is about 82 GiB a rank; MEMORY_RESERVE_GIB and the KV pool come on top, so a Spark
 # still running another engine fails here with a figure that says so.
 check_memory() {
-  local mine parked theirs total
+  local i mine parked total theirs
   read -r mine parked <<< "$(mem_avail_gb)"
   total=$(mem_total_gb)
   [[ -n "$mine" ]] || { warn W_RAM 'Cannot read MemAvailable on this Spark.'; return 0; }
   log "[I_RAM] rank 0: $mine GiB available of $total GiB${parked:+ (${parked} GiB of it parked on the per-CPU page lists)}."
   at_least "$mine" "$MIN_AVAIL_GIB" \
     || fail E_MEMORY "This Spark has $mine GiB available; MIN_AVAIL_GIB=$MIN_AVAIL_GIB is required. Stop whatever else holds its memory (another TensorFold rank?) and try again."
-  theirs=$(worker_avail_gib)
-  if [[ -z "$theirs" ]]; then
-    warn W_RAM "Cannot read $(worker_host)'s available memory; the start goes on."
-    return 0
-  fi
-  log "[I_RAM] rank 1: $theirs GiB available on $(worker_host)."
-  at_least "$theirs" "$MIN_AVAIL_GIB" \
-    || fail E_MEMORY "$(worker_host) has $theirs GiB available; MIN_AVAIL_GIB=$MIN_AVAIL_GIB is required. Stop whatever else holds its memory and try again."
+  for i in $(worker_ids); do
+    theirs=$(worker_avail_gib "$i")
+    if [[ -z "$theirs" ]]; then
+      warn W_RAM "Cannot read $(worker_host "$i")'s available memory; the start goes on."
+      continue
+    fi
+    log "[I_RAM] rank $i: $theirs GiB available on $(worker_host "$i")."
+    at_least "$theirs" "$MIN_AVAIL_GIB" \
+      || fail E_MEMORY "$(worker_host "$i") has $theirs GiB available; MIN_AVAIL_GIB=$MIN_AVAIL_GIB is required. Stop whatever else holds its memory and try again."
+  done
 }
 
 check_disk() {
@@ -275,20 +281,22 @@ check_disk() {
   check_worker_disk
 }
 
-# The worker needs room for the image it loads, and for the checkpoint when it is sent over the link.
+# The workers need room for the image they load, and for the checkpoint when it is sent over the link.
 check_worker_disk() {
-  local need free root
-  need=0
-  if ! wssh docker image inspect "$IMAGE" >/dev/null 2>&1; then need=$(( need + IMAGE_FREE_GIB )); fi
-  if [[ "$WORKER_WEIGHTS" == rsync ]] && ! worker_weights_ready "$WORKER_MODEL_DIR" "$MODEL_REVISION"; then
-    need=$(( need + ${MODEL_FREE_GIB%.*} ))
-  fi
-  (( need > 0 )) || { log "[I_DISK] $(worker_host) needs no new space (image and weights are in place)."; return 0; }
-  root=$(wssh docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
-  free=$(worker_free_gib "$root")
-  [[ "$free" =~ ^[0-9]+$ ]] || { warn W_DISK "Cannot read $(worker_host)'s free disk space; the start goes on."; return 0; }
-  (( free >= need )) || fail E_DISK "$(worker_host) needs about $need GiB free (image and/or checkpoint); it has $free GiB on $root."
-  log "[I_DISK] $(worker_host) has $free GiB free, about $need GiB is needed."
+  local i need free root
+  for i in $(worker_ids); do
+    need=0
+    if ! wssh "$i" docker image inspect "$IMAGE" >/dev/null 2>&1; then need=$(( need + IMAGE_FREE_GIB )); fi
+    if [[ "$(worker_weights "$i")" == rsync ]] && ! worker_weights_ready "$i" "$WORKER_MODEL_DIR" "$MODEL_REVISION"; then
+      need=$(( need + ${MODEL_FREE_GIB%.*} ))
+    fi
+    (( need > 0 )) || { log "[I_DISK] $(worker_host "$i") needs no new space (image and weights are in place)."; continue; }
+    root=$(wssh "$i" docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
+    free=$(worker_free_gib "$i" "$root")
+    [[ "$free" =~ ^[0-9]+$ ]] || { warn W_DISK "Cannot read $(worker_host "$i")'s free disk space; the start goes on."; continue; }
+    (( free >= need )) || fail E_DISK "$(worker_host "$i") needs about $need GiB free (image and/or checkpoint); it has $free GiB on $root."
+    log "[I_DISK] $(worker_host "$i") has $free GiB free, about $need GiB is needed."
+  done
 }
 
 prepare_image() {
@@ -453,32 +461,46 @@ prepare_weights() {
 # still run: every all-gather stays on NCCL, over the same ports, only more slowly.
 check_link() {
   if [[ "$DRY_RUN" == 1 ]]; then
-    log 'Find the link: ip route get <worker>, then the port'"'"'s RDMA device and its RoCE v2 IPv4 GID index on both'
-    log 'Sparks; probe any second rail with a full-size unfragmentable ping before using it.'
-    # Read-only probing, so the plan below prints the real addresses. Placeholders when the worker is out of reach.
-    if [[ -n "$WORKER" ]] && worker_reachable; then
-      detect_link
-    else
-      LINK_SELF="<this Spark's link address>"; LINK_PEER="<the worker's link address>"
+    log 'Find the links: ip route get <peer>, then the port'"'"'s RDMA device and its RoCE v2 IPv4 GID index on every'
+    log 'Sparks'"'"' pair; probe any second rail with a full-size unfragmentable ping before using it.'
+    # Read-only probing, so the plan below prints the real addresses. Placeholders when a worker is out of reach.
+    local i
+    for i in $(worker_ids); do
+      if [[ -n "$(worker_target "$i")" ]] && worker_reachable "$i"; then continue; fi
+      WORKER_DOWN[$i]=1
+      [[ -z "$(worker_target "$i")" ]] || warn W_FABRIC "Cannot reach $(worker_target "$i") over ssh, so the plan shows placeholders for rank $i."
+    done
+    if (( ${#WORKER_DOWN[@]} == $(worker_ids | wc -l) )); then
+      LINK_SELF="<this Spark's link address>"; LINK_PEER="<the workers' link addresses>"
       LINK_DEV='<link netdev>'; WORKER_DEV='<worker link netdev>'
       LINK_HCA='<rdma devices>'; WORKER_HCA='<worker rdma devices>'
       LINK_GID='<gid>'; WORKER_GID='<gid>'
-      warn W_FABRIC "Cannot reach $WORKER over ssh, so the plan shows placeholders for the link."
+      NODE_DEV[0]='<link netdev>'; NODE_HCAS[0]='<rdma devices>'; NODE_GID[0]='<gid>'
+      for i in $(worker_ids); do
+        NODE_DEV[$i]='<worker link netdev>'; NODE_HCAS[$i]='<worker rdma devices>'; NODE_GID[$i]='<gid>'
+        LINK_HEAD_ADDR[$i]="<this Spark's address toward rank $i>"; LINK_WORKER_ADDR[$i]="<rank $i's link address>"
+      done
+    else
+      detect_links
     fi
-    log "Then NCCL_COMM_ID=$LINK_SELF:$NCCL_PORT, NCCL_SOCKET_IFNAME/NCCL_IB_HCA/NCCL_IB_GID_INDEX per rank,"
+    log "Then NCCL_COMM_ID=$([[ "$TP" == 2 ]] && echo "$LINK_SELF" || echo "$MASTER_ADDR"):$NCCL_PORT, NCCL_SOCKET_IFNAME/NCCL_IB_HCA/NCCL_IB_GID_INDEX per rank,"
     log "TF_ROCE=$([[ "$ROCE" == on ]] && echo 1 || echo 0), TF_ROCE_MAX_KB=$ROCE_MAX_KB."
     return 0
   fi
-  detect_link
-  local here there
-  here=$([[ -e /dev/infiniband ]] && echo yes || echo no)
-  there=$(wssh test -e /dev/infiniband >/dev/null 2>&1 && echo yes || echo no)
-  if [[ "$ROCE" == on && ( "$here" == no || "$there" == no ) ]]; then
-    warn W_ROCE "/dev/infiniband is missing on $([[ "$here" == no ]] && echo 'this Spark' || echo "$(worker_host)"): the ranks start, but every all-gather stays on NCCL. Install rdma-core on the host, or set ROCE=off to stop asking."
-  elif [[ "$ROCE" == on ]]; then
-    log "[I_ROCE] Both Sparks expose /dev/infiniband; the ranks will try the RoCE all-gather path (TF_ROCE_MAX_KB=$ROCE_MAX_KB) and fall back to NCCL together if either cannot bring it up."
+  detect_links
+  if [[ "$TP" == 2 ]]; then
+    local here there
+    here=$([[ -e /dev/infiniband ]] && echo yes || echo no)
+    there=$(wssh 1 test -e /dev/infiniband >/dev/null 2>&1 && echo yes || echo no)
+    if [[ "$ROCE" == on && ( "$here" == no || "$there" == no ) ]]; then
+      warn W_ROCE "/dev/infiniband is missing on $([[ "$here" == no ]] && echo 'this Spark' || echo "$(worker_host 1)"): the ranks start, but every all-gather stays on NCCL. Install rdma-core on the host, or set ROCE=off to stop asking."
+    elif [[ "$ROCE" == on ]]; then
+      log "[I_ROCE] Both Sparks expose /dev/infiniband; the ranks will try the RoCE all-gather path (TF_ROCE_MAX_KB=$ROCE_MAX_KB) and fall back to NCCL together if either cannot bring it up."
+    else
+      log '[I_ROCE] ROCE=off: NCCL carries every exchange.'
+    fi
   else
-    log '[I_ROCE] ROCE=off: NCCL carries every exchange.'
+    log '[I_ROCE] TP=3: ROCE=off, NCCL carries every exchange over the triangle.'
   fi
 }
 
@@ -503,10 +525,13 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     [[ "$mode" == --check ]] || check_disk
   fi
   case "$mode" in
-    --image) prepare_image; ship_image ;;
-    --weights) check_weights_access; prepare_weights; model_overlay; prepare_worker_weights ;;
+    --image) prepare_image; for i in $(worker_ids); do ship_image "$i"; done ;;
+    --weights) check_weights_access; prepare_weights; model_overlay; for i in $(worker_ids); do prepare_worker_weights "$i"; done ;;
     --check) [[ "$DRY_RUN" == 1 ]] || { check_gpu; check_memory; image_ready || fail E_IMAGE "Build the image first: scripts/prepare.sh --image ($IMAGE)."; }; check_link ;;
-    *) check_weights_access; prepare_image; ship_image; prepare_weights; model_overlay; check_link; prepare_worker_weights ;;
+    *) check_weights_access; prepare_image
+       for i in $(worker_ids); do ship_image "$i"; done
+       prepare_weights; model_overlay; check_link
+       for i in $(worker_ids); do prepare_worker_weights "$i"; done ;;
   esac
   log 'Prepared. Start the API with ./start.sh.'
 fi

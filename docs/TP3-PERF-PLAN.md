@@ -1,7 +1,24 @@
-# TP3 performance: target, research, and runbook
+# TP3 performance: target, research, and phased plan
 
-Status: research complete, no TP3 benchmark has been run on this fork yet. Execution waits for a
+Status: research complete; no TP3 benchmark has been run on this fork yet. Execution waits for a
 maintenance window (the ancestor 2x container `glm53-flash-tf` is serving).
+
+## 0. Answers to the methodology questions
+
+1. **Long context: yes, but agentic-shaped.** The workload is agentic coding, so the metrics that
+   matter are follow-up TTFT on a cached prefix (1.3-14K new tokens a turn), cache-hit rate on the
+   repeated system prompt and tool definitions, aggregate decode at 4-8 concurrent agents,
+   long-context decode (the per-step cost grows with context), tool-call correctness and code-edit
+   throughput. Cold prefill at 256K is a capacity check, not the target. The 1M window is a
+   capacity requirement.
+2. **Sibling re-baseline: yes.** The sibling's image `tensorfold-glm53:v0.6.0` is present on all
+   three Sparks, its `scripts/local.sh` is the exact config (`PORT=8081`, `PARALLEL=8`,
+   `SPILL_GIB=32`, `COMM=nccl` at TP3), and its checkpoint is the same weights. Run sibling TP2 and
+   TP3 as-is, save both, then run this fork's TP2 and gate it at equal dense width and quality, then
+   TP3. Interleave boots (A/B/A) to control drift.
+3. **Context caching: yes, after the TP3 baseline.** Test `CACHE_FIRST=1`, `PROMPT_CACHE_GIB`,
+   `LEARN_GIB`, `KV_SHARD` and `PROMPT_CACHE_MIN_GIB` with agentic-shaped tests. The cache changes
+   TTFT and prefill avoided, not decode tok/s.
 
 ## 1. Target
 
@@ -23,31 +40,35 @@ Prefill: 2,000.6 / 2,000.4 / 2,064.2 / 2,003.6 / 1,881.7 / 1,654.5 tok/s at 8,21
 **Target: match or beat the sibling's TP3 row** (77.6 single, 146.2 at four, prefill ~2,000 tok/s).
 Floor: the sibling's 2x row (60.4 / 108.8, prefill ~1,950).
 
-### Fairness caveats (must be resolved before claiming a win)
+### Fairness caveats
 
 1. **Dense width.** The sibling's TP3 numbers are `DENSE=q4`; this fork's default is `DENSE=q8` and
-   its README says q4 dense is rejected on quality. q4 is a speed advantage the fork does not take
-   by default. Measure both widths and report the quality gate separately.
+   its README says q4 dense is rejected on quality. Measure both widths and report the quality gate
+   separately.
 2. **Clocks.** The sibling's README caps the GPU clocks at 2,200 MHz; this fork's official numbers
    do not state a cap. Pin the same clock policy for both.
-3. **Harness.** The user chose sparkDash only. Use the same sparkDash version, prompts, temperature
-   (0.7), thinking (on), `max_tokens` (400) and concurrency set for every leg.
+3. **Harness.** sparkDash only: same version, prompts, temperature (0.7), thinking (on),
+   `max_tokens` (400) and concurrency set for every leg.
 4. **Engine lineage.** The sibling's TP3 is the Python engine v1.5; this fork is the native Zig
-   engine at `f350cd3e` + 110 patches. The fork's README already says "different engine lineage,
-   different patch stack, different numbers."
+   engine at `f350cd3e` + 110 patches. The comparison is engine-vs-engine, not just TP2-vs-TP3.
 
 ## 2. Current state
 
 - Branch `tp3` merged with `origin/main` (`81a84f5`); `scripts/tests/run.sh` passes.
 - Three Sparks reachable: dgx-1 `10.0.10.4` (head), dgx2 `10.100.112.1` (rank 1), dgx3
-  `10.100.116.2` (rank 2). `scripts/local.sh` sets `WORKER`, `WORKER2`, `MASTER_ADDR=10.0.10.4`,
-  `PARALLEL=8`, `NCCL_CHANNELS=8`.
-- Last TP3 start (`logs/tp3-console.log`, 2026-11-06): `PARALLEL=4`, drafter on, 9.0 GiB prompt
+  `10.100.116.2` (rank 2).
+- This fork's `scripts/local.sh`: `WORKER`, `WORKER2`, `MASTER_ADDR=10.0.10.4`, `PARALLEL=8`,
+  `NCCL_CHANNELS=8`; no `PORT`, so it serves on `8020`.
+- The sibling's `scripts/local.sh`: `PORT=8081`, `PARALLEL=8`, `SPILL_GIB=32`,
+  `TF_GLM_KEPT_BYTES_GIB=4`, `TF_GLM_EXL3_DEC_ORDER=1`, `MAX_QUEUED=2`, `TF_GLM_LOOP_GUARD=1`;
+  `start-tp3.sh` sets `COMM=nccl`.
+- Images present on all three Sparks: sibling `tensorfold-glm53:v0.6.0`; this fork
+  `tensorfold-glm53-spark:3559958a3411`.
+- Last fork TP3 start (`logs/tp3-console.log`, 2026-11-06): `PARALLEL=4`, drafter on, 9.0 GiB prompt
   cache, NCCL 2.30.7, 12 IB connections per peer, `ROCE=off`.
 - No TP3 decode/prefill numbers are recorded in this fork.
-- The running `glm53-flash-tf` container is the ancestor 2x recipe (`tensorfold-glm53:v0.6.0`), not
-  this fork. sparkDash's `config/sparks.json` points `dgx1` at port `8081`; this fork defaults to
-  `8020`. Align the port before benchmarking.
+- sparkDash's `config/sparks.json` points `dgx1` at port `8081`; the sibling matches, this fork does
+  not. Set `PORT=8081` in the fork's `local.sh` for the benchmark, or update sparkDash to `8020`.
 
 ## 3. Bottleneck model
 
@@ -123,13 +144,16 @@ deeper window should pay; the `cut` rule does not read costs, while `tpm` does.
 
 ## 5. A/B matrix
 
-Every leg: `./start-tp3.sh restart` with the env exported, then sparkDash decode (1/2/4/8) and
-prefill (8K/32K/128K), then the contract corpus and quality gate. One boot per leg; alternate
-baseline and candidate boots to expose drift.
+Every leg: start the engine with the env exported, then sparkDash decode (1/2/4/8) and prefill
+(8K/32K/128K), then the contract corpus and quality gate. One boot per leg; alternate baseline and
+candidate boots to expose drift.
 
 | Leg | Env | Question |
 | --- | --- | --- |
-| baseline | current `local.sh` | What does TP3 do today? |
+| sibling-tp2 | sibling `local.sh` as-is | Matched 2x baseline |
+| sibling-tp3 | sibling `start-tp3.sh` (`COMM=nccl`) | Matched TP3 baseline |
+| fork-tp2 | fork `local.sh` (`PORT=8081`) | Is this fork's 2x at least the sibling's? |
+| fork-tp3 | fork `start-tp3.sh` | What does TP3 do today? |
 | no-drafter | `DRAFTER=none` | How much does the drafter cost? |
 | trace | `TF_GLM_DFLASH2_TRACE=1 TF_GLM_DFLASH2_FORCE=1,2,3,4,5,6,7,8` | TP3 verify line and landing rates |
 | tpm | `TF_GLM_DRAFT_RULE=tpm TF_GLM_VERIFY_MS=<fit>` | Does cost-aware depth pay at TP3? |
@@ -155,8 +179,91 @@ baseline and candidate boots to expose drift.
 - Drafted replies identical to undrafted; concurrent hashes identical to solo runs at the same
   world size.
 - Tool calls whole (sparkDash Tool Eval Bench), long-context needle, no TP2 regression.
+- Agentic replay: every turn's reply and tool call equal to the baseline; cache hits do not change
+  the reply.
 
-## 7. Runbook (maintenance window)
+## 7. Phased plan
+
+### Phase 0 — Sync and guardrails (done)
+
+Merge, tests, branch state. No code changes yet.
+
+### Phase 1 — Matched baselines
+
+1. **Sibling TP2 as-is.** In `GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold`, stop the running
+   container, `./start.sh`, wait for `/health`, run sparkDash decode (1/2/4/8) and prefill
+   (8K/32K/128K), save as `baseline-sibling-tp2`. Record the startup line, clocks, memory.
+2. **Sibling TP3 as-is.** `./start-tp3.sh` (`COMM=nccl`), same measurements, save as
+   `baseline-sibling-tp3`.
+3. **This fork TP2.** Set `PORT=8081` in `scripts/local.sh` (or update sparkDash to `8020`),
+   `./start.sh`, same measurements, save as `baseline-fork-tp2`.
+4. **This fork TP3.** `./start-tp3.sh`, same measurements, save as `baseline-fork-tp3`.
+5. **Gate.** Fork TP2 >= sibling TP2 at equal dense width and quality. If it is behind, stop and
+   decide: port engine improvements, adjust the target, or use the sibling's engine for TP3.
+
+Interleave boots (sibling, fork, sibling, fork) to control thermal and clock drift. Run q8 and q4
+for both engines; q8 is the quality baseline, q4 is the speed comparison.
+
+### Phase 2 — Agentic workload profile
+
+Define a length-matched replay from the real agentic shape (5.6K to 222K over 47 turns, 1.3-14K new
+tokens a turn, tool calls, code edits, repeated system prompt and tool definitions). The repo has
+the shape in `docs/AGENT-v2.md` (RTX recipe) and a small loop in `scripts/cache-replay.py`; build a
+synthetic replay from the shape, no production log needed.
+
+Metrics:
+
+- Follow-up TTFT by new-token bucket (1.3K / 4K / 8K / 14K).
+- Cache-hit rate and cached tokens per turn.
+- Aggregate decode as total tokens / makespan at 4 and 8 concurrent agents.
+- Per-turn decode and tokens/round.
+- Tool-call correctness and code-edit throughput.
+- Long-context decode at 32K / 128K / 256K start context.
+
+Run the replay on the sibling TP2/TP3 and the fork TP2/TP3. This is the workload the target should
+be judged on; the sparkDash table is the public comparison.
+
+### Phase 3 — TP3 tuning
+
+Run L1-L6 in the A/B matrix, gated on the agentic profile and the sparkDash table. Order: L1 (draft
+rule), L2 (drafter MLP), L3 (NCCL), L4 (prefill), L5 (memory), L6 (dense width). L7 only if the
+measured gap remains.
+
+### Phase 4 — Context caching
+
+Test the fork's cache features on the agentic replay:
+
+- `CACHE_FIRST=1 PROMPT_CACHE_GIB=12` (long-session setting) vs off.
+- `LEARN_GIB=30` for eviction/restart.
+- `KV_SHARD=1 CACHE_FIRST=1 PROMPT_CACHE_GIB=6` for pool size.
+- `PROMPT_CACHE_MIN_GIB` to enforce a floor.
+
+Metrics: follow-up TTFT, cached tokens, prefill tokens avoided, decode unchanged, memory, startup
+line (pages, cache GiB). The cache is per rank and replicated at TP3; measure the funded cache on
+the tightest rank.
+
+### Phase 5 — Ship
+
+Update the README TP3 section with the measured numbers and the winning profile, add a CHANGELOG
+entry, add a TP3 block to `scripts/local.sh.example`, and add tests for any new knob. Keep the TP2
+path unchanged.
+
+## 8. Research gaps and decisions
+
+1. **Agentic replay definition.** The shape is known; the exact prompts are not. Build a synthetic
+   length-matched replay from the shape (no production log). Decision: synthetic replay vs capture a
+   real session.
+2. **Sibling re-baseline execution.** The image, weights and `local.sh` are present, so it is
+   feasible. Confirm the sibling's `start.sh` works with the current `local.sh` and the three
+   Sparks; its `PORT=8081` matches sparkDash.
+3. **Dense width.** q4 vs q8. Decision: measure both; q8 is the quality baseline, q4 is the speed
+   comparison. If q4 fails the quality gate, restate the target at equal quality.
+4. **TP2 gate outcome.** If the fork's TP2 is behind the sibling's, decide: port engine
+   improvements, adjust the target, or use the sibling's engine for TP3.
+5. **Port alignment.** Sibling `8081`, fork `8020`. Set the fork to `8081` for the benchmark or
+   update sparkDash's `llmPorts`.
+
+## 9. Runbook
 
 Pre-flight:
 
@@ -168,39 +275,51 @@ for h in 10.0.10.4 10.100.112.1 10.100.116.2; do ping -c1 -W1 "$h"; done
 docker ps
 ```
 
-Align the port: either set `PORT=8081` in `scripts/local.sh` (sparkDash's `dgx1` unit) or change
-`config/sparks.json` `llmPorts` to `8020`.
-
-Stop and start:
+Sibling baseline:
 
 ```sh
-docker stop glm53-flash-tf          # the ancestor 2x service
-./stop.sh                           # this fork's ranks, if any
-./start-tp3.sh                      # baseline
-curl -s http://127.0.0.1:8020/health
+cd /home/piresbruno/developer/recipes/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold
+./stop.sh
+./start.sh                 # TP2
+# sparkDash decode/prefill on port 8081
+./stop.sh
+./start-tp3.sh             # TP3, COMM=nccl
+# sparkDash decode/prefill on port 8081
+./stop.sh
 ```
 
-Record the startup line (`logs/current/rank*.log`: pages, cache GiB), `nvidia-smi` clocks, and
-`free -g` on every rank.
+This fork:
+
+```sh
+cd /home/piresbruno/developer/recipes/GLM-5.3-Flash-DGX-Sparks-1104
+# set PORT=8081 in scripts/local.sh for the benchmark, or update sparkDash to 8020
+./stop.sh
+./start.sh                 # TP2
+# sparkDash decode/prefill
+./stop.sh
+./start-tp3.sh             # TP3
+curl -s http://127.0.0.1:8081/health
+```
 
 sparkDash (API on `127.0.0.1:5555`):
 
 ```sh
 curl -s -X POST http://127.0.0.1:5555/api/sparks/dgx1/llm/bench \
   -H 'Content-Type: application/json' \
-  -d '{"port":8020,"concurrencies":[1,2,4,8],"maxTokens":400,"promptType":"prose","temperature":0.7,"thinking":true}'
+  -d '{"port":8081,"concurrencies":[1,2,4,8],"maxTokens":400,"promptType":"prose","temperature":0.7,"thinking":true}'
 curl -s http://127.0.0.1:5555/api/sparks/dgx1/llm/bench
 curl -s -X POST http://127.0.0.1:5555/api/sparks/dgx1/llm/prefill-bench \
   -H 'Content-Type: application/json' \
-  -d '{"port":8020,"contextSizes":[8192,32768,131072]}'
+  -d '{"port":8081,"contextSizes":[8192,32768,131072]}'
 ```
 
 Internal contract and quality:
 
 ```sh
-U=http://127.0.0.1:8020 python3 docs/dec.py tp3-baseline --contract
-U=http://127.0.0.1:8020 python3 docs/quality.py
-U=http://127.0.0.1:8020 python3 docs/nllpaired.py tp3-baseline
+U=http://127.0.0.1:8081 python3 docs/dec.py tp3-baseline --contract
+U=http://127.0.0.1:8081 python3 docs/quality.py
+U=http://127.0.0.1:8081 python3 docs/nllpaired.py tp3-baseline
+python3 scripts/cache-replay.py http://127.0.0.1:8081
 ```
 
 Trace leg:
@@ -217,7 +336,7 @@ Apply the best draft rule, re-measure, then run the transport, prefill and memor
 leg in `docs/speed/RESULTS.md`; update the README TP3 section and CHANGELOG only after the gates
 pass.
 
-## 8. Risks and decision points
+## 10. Risks
 
 - **q4 vs q8.** The target is measured at q4; the fork defaults to q8. If q4 fails the quality gate,
   the target must be restated at equal quality.

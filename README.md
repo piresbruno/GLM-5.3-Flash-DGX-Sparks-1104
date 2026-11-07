@@ -19,7 +19,7 @@
 
 **Engine: TensorFold 1.1.9** (`tensorfold-native --version`), upstream commit
 [`f350cd3e`](https://github.com/ashhart/TensorFold/commit/f350cd3ea253a042e205746928271f9d8f71a82d) plus this recipe's
-108 engine patches (`patches/engine/`).
+110 engine patches (`patches/engine/`).
 
 This recipe serves GLM-5.3-Flash from an EXL3 checkpoint on **two NVIDIA DGX Sparks** (GB10, 128 GB unified memory
 each) at tensor parallel 2, one rank on each Spark, over their ConnectX-7 link. It uses TensorFold's native Zig/CUDA
@@ -49,11 +49,12 @@ The engine is TensorFold 1.1.9 at commit `f350cd3e` ([ashhart/TensorFold](https:
 
 ## What is checked
 
-108 patches apply to `f350cd3e` with no rejects; the image builds on aarch64 for `sm_121` (about 6 minutes) and
+110 patches apply to `f350cd3e` with no rejects; the image builds on aarch64 for `sm_121` (about 6 minutes) and
 reaches the worker by content; link discovery finds both PCIe twins of the cabled port and the RoCE v2 GID that
 holds each port's own IPv4; NCCL and the engine's RDMA all-gather run over the cable; the full 1,048,576-token window
 serves 8 streams beside a 3.6 GiB prompt cache; greedy replies are byte-stable across every change
-([CHANGELOG.md](CHANGELOG.md)). Image input was checked by a user (issue 8: PNG, and four frames in order); video input
+([CHANGELOG.md](CHANGELOG.md)); sparkDash's quality suite scores the served template's effort line
+([The effort line](#the-effort-line)). Image input was checked by a user (issue 8: PNG, and four frames in order); video input
 needs the `WITH_VIDEO=1` image (checked here: a three-colour clip described in order). `W8A8` is stashed on quality.
 
 ## Performance
@@ -180,7 +181,8 @@ prompt's first token comes about 47% later than at `1`. Replies are byte-identic
   reserve kept free.
 - **The page pool takes whole 1M windows before the prompt cache**, so a larger room can silently leave the cache at
   zero and every chat turn re-reads its history. The 9.5 GiB reserve holds the pool at two windows; after a start,
-  rank 0's startup line must show `4098 pages`, `prompt cache: N GiB` and no `cannot keep one state` warning.
+  rank 0's startup line must show `4098 pages` (with `CACHE_FIRST=1 PROMPT_CACHE_GIB=12` below: one window,
+  `2056 pages` at `PARALLEL=8`), `prompt cache: N GiB` and no `cannot keep one state` warning.
 - **The cache is funded from the remainder**, so `PROMPT_CACHE_GIB` only caps it: room after the reserve, minus the
   pool, minus about 0.42 GiB of fixed state for each stream past the first (measured on issue 3). Eight streams at
   the 1M window leave 0.7-0.9 GiB whatever the cap says; `PARALLEL=4` at the same window funds an 8 GiB cap, and a
@@ -189,8 +191,8 @@ prompt's first token comes about 47% later than at `1`. Replies are byte-identic
   cache (1.2 GiB with 2.4 GiB less room, issue 7); the startup line is the check.
 - **What the cache keeps, at this pin** (issues 3 and 7): hits land on the 4,096-row prompt-chunk grid, so a
   4,870-token prompt resumes 4,096 and up to 4,095 trailing tokens are prefilled again each turn (about 2.5 s); the
-  cache is device memory only, and nothing survives a restart (the CUDA GLM family refuses `--learn-conversations`
-  at `f350cd3e`). A 1.2 GiB cache kept one conversation up to 252k tokens but not 378k, and two of eight ~38k
+  cache is device memory only, and without `LEARN_GIB` nothing survives a restart (the CUDA GLM family refuses
+  `--learn-conversations` at `f350cd3e`; engine patch 0109 adds it, see below). A 1.2 GiB cache kept one conversation up to 252k tokens but not 378k, and two of eight ~38k
   conversations recalled newest first. For many long-lived agent sessions, size `PARALLEL` and `CONTEXT` for the
   cache (see above) rather than for the stream count.
 - **Long agent sessions: `CACHE_FIRST=1 PROMPT_CACHE_GIB=12`** (engine patch 0108). The cache is set aside before
@@ -202,7 +204,36 @@ prompt's first token comes about 47% later than at `1`. Replies are byte-identic
   and three concurrent agent loops ran as fast as without it. Without it, the served config resumes 1 of 8 and not the
   long one. The trade: the streams together hold one window's tokens at a time instead of two, so a second
   request past ~1M tokens of live context waits. `PARALLEL=2 CONTEXT=524288 PROMPT_CACHE_GIB=32` also keeps them
-  (12.4 GiB), at two streams. There is no disk tier yet, so nothing survives a restart.
+  (12.4 GiB), at two streams. Add `LEARN_GIB` (below) so the states also survive eviction and restarts.
+  With `CACHE_FIRST=1`, `PROMPT_CACHE_GIB` is a priority, not a floor: it is taken off the room only to count the
+  streams' whole windows, and the cache then gets what those windows leave, up to the ask. So a larger ask can fund
+  more cache than a smaller one, by costing the streams a window, and a lower `CONTEXT` alone can buy a second window
+  instead of more cache. On a second pair (issue 16, 17.8-18.9 GiB of room) `CONTEXT=524288` funded 9.7 GiB with
+  `PROMPT_CACHE_GIB=12` (two windows, 2,050 pages) and 12.9 GiB with `14` (one window, 1,032 pages). Read the page
+  count and the funded cache in the startup line after every change.
+- **Conversations on disk: `LEARN_GIB=30`** (engine patch 0109, `--learn-conversations`, off by default). Kept prompt
+  states also go to disk in `CACHE_DIR/learn` on the head Spark, every rank's part, so a conversation whose device
+  copy was evicted, or that outlived a restart, resumes from disk instead of prefilling again. No state is written
+  while the disk has under `LEARN_MIN_FREE_GIB` (15) free. Measured on the pair (2026-11-06, `PARALLEL=8`, 1M window,
+  DFlash2, Ablit): an 18.7k-token conversation's next turn after a restart has its first token in 1.9 s (cold: 10.7 s)
+  and after an eviction in 2.5 s; a 102.5k-token one after a restart in 1.8 s (1,013 MiB read in 1.4 s; cold: 58.4 s).
+  Replies equal the in-memory resume's. A state is written behind the request (713 MiB in 1.5 s for 53k tokens) and
+  costs a stream decoding beside it about 1% (34.57 against 34.77 tok/s). A state read from disk restarts DFlash2 at
+  its mark, as `TF_GLM_SNAP_DRAFTER=0` does for one in memory. Damaged files fail their check and the turn prefills.
+  About 0.5 GiB a 16k-token state, less for later turns, which share earlier turns' rows. Off: replies byte-identical.
+- **KV sharding: `KV_SHARD=1`** (engine patch 0110, `TF_GLM_KV_SHARD`, off by default). Each stream's FP8 latent rows
+  live on one Spark, its owner, instead of on both (the pooled index keys stay on both, as the indexer runs on both),
+  so a token costs 3,542 bytes a rank instead of 6,380 and the same memory holds about twice the tokens. The other
+  Spark's queries go to the owner for attention, so decode costs 1-4%. Measured on the pair (2026-11-06,
+  `PARALLEL=8`, 1M window, DFlash2, Ablit): at the defaults the pool goes from 4,098 to 8,196 pages (2.10M to 4.20M
+  tokens); decode 34.93 to 34.37 tok/s at one stream and 85.0 to 82.0 aggregate at eight; cold first token unchanged;
+  every greedy reply identical (decode, 1-8 concurrent streams, eight 30k contexts at once, a 102.5k conversation).
+  The pool then takes most of the room and the prompt cache gets 0.5-1.2 GiB, too little to keep a 100k-token
+  conversation (880 MiB on its owner), so **use it with `CACHE_FIRST=1 PROMPT_CACHE_GIB=6`**: a 4.1 GiB cache a
+  rank and 6,147 pages (3.15M tokens), both more than unsharded at the defaults (2.4 GiB, 2.10M). With `LEARN_GIB`
+  each Spark writes the rows it holds and a read lands on an owner chosen then: the 102.5k conversation resumed
+  after a restart with its first token in 1.13 s (1,013 MiB in 698 ms). A store written sharded is not read
+  unsharded or the reverse (its identity differs), so turning `KV_SHARD` on or off starts an empty one.
 - `HOST_CACHE_GIB=0` on GB10 (a pinned host tier takes the pool's own memory). The memory guard stops the pair in
   order when a Spark stays under 2.5 GiB available, and logs that to `logs/current/memguard.log`. To free memory:
   lower `PARALLEL`, `DENSE`/`HEAD` bits or `VISION=0`; raise `MEMORY_RESERVE_GIB` on out-of-memory errors.
@@ -247,15 +278,19 @@ variables. **The served pair's `local.sh`** sets `PORT=8888`, `PARALLEL=8`, `CON
 | `PREFILL_SHARE`, `PREFILL_BUDGET` | `0.68`, empty | See [Prefill beside decoding](#prefill-beside-decoding) |
 | `CONTEXT`, `CONTEXT_MAX` | `auto`, `1048576` | See [CONTEXT=auto](#contextauto) |
 | `KV`, `KV_PAGES` | `fp8`, `on` | `--kv-cache`, one shared pool of 512-row pages with `CONTEXT` as one request's cap |
-| `DENSE`, `HEAD` | `q8`, `q8` | `bf16`, `q8`, `q6` or `q4` for the dense linears and the LM head |
+| `DENSE`, `HEAD` | `q8`, `bf16` | `bf16`, `q8`, `q6` or `q4` for the dense linears and the LM head; the pair's `local.sh` sets `HEAD=q8` |
 | `MEMORY_RESERVE_GIB`, `HOST_CACHE_GIB`, `PROMPT_CACHE_GIB` | `12`, `0`, empty | See [Memory](#memory-on-a-128-gb-unified-spark); the pair runs the reserve at 9.5 |
-| `CACHE_FIRST` | `0` | `1` sets `PROMPT_CACHE_GIB` (required) aside before the streams' windows (`TF_PROMPT_CACHE_FIRST`, patch 0108), so the cap becomes the cache; see [Memory](#memory-on-a-128-gb-unified-spark) |
+| `LEARN_GIB`, `LEARN_MIN_FREE_GIB` | `0`, `15` | `LEARN_GIB` > 0 keeps the prompt states on disk too, up to that many GiB (`--learn-conversations`, patch 0109); see [Memory](#memory-on-a-128-gb-unified-spark) |
+| `KV_SHARD` | `0` | `1` keeps each stream's latent rows on one Spark (`TF_GLM_KV_SHARD`, patch 0110): about twice the tokens, 1-4% decode; use with `CACHE_FIRST=1 PROMPT_CACHE_GIB=6`, see [Memory](#memory-on-a-128-gb-unified-spark). Needs `KV=fp8`, KV pages, DFlash2 or no drafter |
+| `CACHE_FIRST` | `0` | `1` sets `PROMPT_CACHE_GIB` (required) aside before the streams' windows (`TF_PROMPT_CACHE_FIRST`, patch 0108), so the cache comes first, still capped by what the room leaves (set `PROMPT_CACHE_MIN_GIB` to enforce a floor); see [Memory](#memory-on-a-128-gb-unified-spark) |
+| `PROMPT_CACHE_MIN_GIB` | empty | The smallest prompt cache a start may serve with. `start.sh` reads each rank's startup line and stops both ranks before LIVE (`E_CACHE`) when one funds less; the cache is what that start's room leaves, so `PROMPT_CACHE_GIB` caps it but does not guarantee it, even with `CACHE_FIRST=1` (issue 16). Empty: no check |
 | `WITH_VIDEO` | `0` | `1` builds `libtfvideo.so` (FFmpeg 9.0.2, static, LGPL; h264/hevc/vp8/vp9/mpeg4 in mp4/mkv) into its own image tag, so `VISION=1` serves `video_url` parts; a few minutes more at build |
 | `VISION`, `VISION_MAX_IMAGES`, `CHAT_TEMPLATE` | `1`, `50`, `auto` | Image input (`image_url` parts) on rank 0's tower, with `templates/glm-5.3-flash-vision.jinja`. `video_url` parts too with `WITH_VIDEO=1` (otherwise HTTP 500, issue 8); audio parts are unsupported and an mp4's audio track is ignored |
-| `THINKING`, `REASONING_EFFORT`, `MAX_TOKENS`, `CLEAR_THINKING` | `0`, `high`, `32768`, `1` | Request defaults; earlier turns' reasoning is dropped from the prompt |
+| `THINKING`, `REASONING_EFFORT`, `MAX_TOKENS`, `CLEAR_THINKING` | `0`, `xhigh`, `32768`, `1` | Request defaults (`xhigh` renders the checkpoint's trained "Reasoning Effort: Max" line); earlier turns' reasoning is dropped from the prompt |
+| `EFFORT_LINE` | `thinking` | The template's `<|system|>Reasoning Effort: Max` line with thinking on only, as TensorFold v0.6.0's recipe wrote it (the served template is written to `.state/chat_template.jinja`); `always` keeps the checkpoint's template, which writes it into every prompt and makes a thinking-off reply reason in its answer. See [The effort line](#the-effort-line) |
 | `ABSORB_MMA`, `W8A8` | `1`, `0` | Prompt numerics: `ABSORB_MMA` is free (+8.0%, identical answers); `W8A8` rounds activations and stays off |
 | `CE_EXCHANGE` | `0` | Needs CUDA IPC between ranks, which two Sparks do not have |
-| `SERVED_NAME`, `SERVE_EXTRA_ARGS`, `TENSORFOLD_API_KEY` | `GLM-5.3-Flash`, empty, unset | The model id clients send; more `serve` flags; a bearer key for every route but `/health` |
+| `SERVED_NAME`, `SERVE_EXTRA_ARGS`, `TENSORFOLD_API_KEY` | `GLM-5.3-Flash`, empty, unset | The model id clients send; more `serve` flags; a bearer key for every route but `/health`. Requests that send no sampling fields get the checkpoint's `generation_config.json` (temperature 1.0, top_p 0.95) and no `top_k`; the pair's `local.sh` sets `SERVE_EXTRA_ARGS='--top-k 20'`, the old deployment's default (greedy replies unchanged) |
 
 ### Build, checks and timeouts
 
@@ -315,11 +350,35 @@ What it does, streamed or not:
 Leave it off for a client that reads tool calls out of the reply text itself (tools described in its own system prompt,
 no `tools` field): the guard would remove the calls that client is waiting for.
 
+## The effort line
+
+The checkpoint's chat template (and this recipe's vision copy of it) opens every prompt with
+`<|system|>Reasoning Effort: Max` unless a request's `reasoning_effort` is `low` or `high`: its second line maps
+anything else, an absent value included, to Max. The engine renders the template as written, so a thinking-off
+prompt carries the line too (7 tokens: `/tokenize` on a one-line user message counts 27 against 20 without it), and
+with thinking off the model reasons in its answer instead of answering. TensorFold v0.6.0's recipe, whose server
+rendered GLM's prompt in its own code, wrote the line with thinking on only.
+
+Measured with sparkDash's quality suite on this pair (greedy, seed fixed, the same 755 items; the v0.6.0 run served
+`DENSE=fp8 KV=bf16`): with the line in every prompt, QA 79.3% (119/150) against v0.6.0's 84.0%, with five
+"binary representation, digits only" items cut by `max_tokens` 64 mid-division and four string reversals transposed;
+MMLU 91.2% (260/285) against 88.1%, the longer visible reasoning helping under its 1,024-token budget. Replaying the
+server's exact prompt through `/v1/completions` with and without the line reproduces every one of those flips, and
+the thinking-on categories (reason, arith, track, GSM8K) render the same prompt on both servers. With
+`EFFORT_LINE=thinking`, the same image: QA 86.0% (129/150), 140 of 150 replies byte-identical to v0.6.0's; MMLU
+88.4% (252/285); reason, arith, track and GSM8K byte-identical to the run with the line, and no reply ends on
+`length`.
+
+`EFFORT_LINE=thinking` (default) writes the line with thinking on only: `start.sh` copies the chosen template to
+`.state/chat_template.jinja` with its second line taking the effort from `reasoning_effort`, which the engine passes
+with thinking on and leaves null with thinking off, and serves that copy on both ranks. `EFFORT_LINE=always` serves
+the template as it is. A `CHAT_TEMPLATE` of your own is served as it is either way.
+
 ## Engine patches
 
-`patches/engine/` holds 108 patches on TensorFold `f350cd3e`, applied in filename order at image build: 0001-0093 are
+`patches/engine/` holds 110 patches on TensorFold `f350cd3e`, applied in filename order at image build: 0001-0093 are
 the [RTX PRO 6000 recipe](https://github.com/MiaAI-Lab/GLM-5.3-Flash-2x-RTX-PRO-6000-TensorFold)'s, unchanged;
-0094-0108 are this pair's own or ported from that recipe. None is GB10-specific: the arch-gated kernels test
+0094-0110 are this pair's own or ported from that recipe or from upstream. None is GB10-specific: the arch-gated kernels test
 `__CUDA_ARCH__ >= 1200`, which `sm_121` satisfies.
 
 | Patches | What they do |
@@ -338,6 +397,8 @@ the [RTX PRO 6000 recipe](https://github.com/MiaAI-Lab/GLM-5.3-Flash-2x-RTX-PRO-
 | 0105 | An untyped tool parameter takes the JSON object or array the model wrote; text stays text (sibling recipe issue #180) |
 | 0107 | `TF_TOOL_CALL_GUARD=1` (opt-in, off by default): tool-call markup never reaches the client as text. A request that offers no tools (none sent, or `tool_choice: "none"`) although its history called them gets a closing system note that tools are unavailable, and any `<tool_call>` the model writes anyway is hidden; a request that offers tools has calls to tools it did not offer, and malformed calls, hidden. Streamed or whole; each hide is logged (`tool-call guard:`). Off: replies byte-identical |
 | 0108 | `TF_PROMPT_CACHE_FIRST=1` (`CACHE_FIRST=1`, opt-in): the prompt cache is set aside before the room is counted in whole windows; off, the plan is as before. The startup log says when the room funds less cache than `--prompt-cache-gib` asks, and what frees more |
+| 0109 | `--learn-conversations` for GLM on CUDA (`LEARN_GIB`, off by default), a backport of upstream [#1411](https://github.com/ashhart/TensorFold/pull/1411): kept prompt states on disk, every rank's part, written behind the request and read back (ahead of a queued turn when it can) after an eviction or a restart. On this stack the disk image copies 0015's two-tier lease page by page and rank 1's part travels the follow link of 0031. `--spill-gib` and `--checkpoint-slots` are refused for GLM. Off: replies byte-identical |
+| 0110 | KV sharding (`KV_SHARD=1`, `TF_GLM_KV_SHARD`, off by default) at TP=2, toward upstream [#1431](https://github.com/ashhart/TensorFold/issues/1431): each stream's FP8 latent rows on its owner rank, a second page table pointing off-owner at a discard page, owner-computed decode and verify (no new kernel), prompts on a borrowed twin, kept states carried to another owner in 32 MiB pieces, and 0109's disk image under it. Refused by name with the MTP drafter, `--parallel 1`, other KV caches, or a part under 131k tokens. `tf-cuda-test glm-kv-shard-check` checks it against an unsharded twin byte for byte. Off: replies byte-identical |
 
 Every default-on patch was A/B tested against the image before it: greedy replies identical plus a measured gain.
 
@@ -352,6 +413,7 @@ only ever stops containers labelled `tf.recipe=glm53-spark`.
 | Symptom | Cause and fix |
 | --- | --- |
 | `[E_WORKER]` | ssh, Docker or the NVIDIA runtime is not ready on the worker; the message names which |
+| A thinking-off reply works the sum out in its answer and `finish_reason` is `length` on a short `max_tokens` | The prompt carries the template's `Reasoning Effort: Max` line (`EFFORT_LINE=always`, or a `CHAT_TEMPLATE` of your own); `EFFORT_LINE=thinking` (default) writes it with thinking on only. `/tokenize` on a one-line user message shows it: 7 tokens more |
 | `[E_FABRIC]` | No directly reached address, or no RoCE v2 GID holding an IPv4 on the link's port: cable the Sparks on one subnet, or set `FABRIC_PEER` / `NCCL_IB_GID_INDEX` |
 | `[W_FABRIC]` a rail left out | The second rail does not carry a full-size ping; check the cable, the twin's address and MTU |
 | `[E_MEMORY]`, `[E_PORT]` | Less than `MIN_AVAIL_GIB` available (another rank, usually), or a port in use |
@@ -360,7 +422,10 @@ only ever stops containers labelled `tf.recipe=glm53-spark`.
 | A long prompt dies in a RoCE gather | The gather has no wait setting at this pin; `ROCE=off` puts every exchange on NCCL |
 | `--parallel N needs … GiB`, `[memguard]` | The window or stream count does not fit, or a Spark went under the floor: lower `CONTEXT`/`PARALLEL` or raise `MEMORY_RESERVE_GIB` |
 | No prompt cache in the startup line, `cannot keep one state` | The page pool took a third window: raise `MEMORY_RESERVE_GIB` (the engine's own hint to lower it is the wrong direction here; see [Memory](#memory-on-a-128-gb-unified-spark)) |
-| A prompt cache far under `PROMPT_CACHE_GIB`; `prompt cache: the room funds X GiB of the Y GiB` | The cap never binds: the cache is the remainder after the pool and the streams' fixed parts. Set `CACHE_FIRST=1`, or lower `PARALLEL` or `CONTEXT` (see [Memory](#memory-on-a-128-gb-unified-spark)) |
+| A prompt cache far under `PROMPT_CACHE_GIB`; `prompt cache: the room funds X GiB of the Y GiB` | The cap never binds: the cache is the remainder after the pool and the streams' fixed parts. Set `CACHE_FIRST=1`, or lower `PARALLEL` or `CONTEXT` (see [Memory](#memory-on-a-128-gb-unified-spark)). With `CACHE_FIRST=1` already on, the pool kept a whole window more than the cache left room for: raise `PROMPT_CACHE_GIB` until the page count drops by a window (issue 16) |
+| `[E_CONFIG] NCCL_SOCKET_IFNAME must be a netdev name.`, or `[W_CONFIG] NCCL_SOCKET_IFNAME=^… is an NCCL exclusion list` | An exported value wins over `scripts/local.sh`. An exclusion list such as `^lo,docker` from `/etc/profile.d` is set aside with that warning and the link is found as when empty (issue 17); any other value must be one netdev: `NCCL_SOCKET_IFNAME=<netdev> ./start.sh`, or `env -u NCCL_SOCKET_IFNAME ./start.sh` |
+| `git pull` will not fast-forward a clone from before 2026-11-04 | The history was rewritten that day, so a clone from then (such as `0049d7c`) shares no commit with `main`: take a fresh clone and carry `scripts/local.sh` and `.env` over (issue 16) |
+| `[E_CACHE] Rank N funds a X GiB prompt cache, under PROMPT_CACHE_MIN_GIB` | That start's room funded less cache than the minimum (the room varies by a GiB or more between starts). Lower `PARALLEL` or `CONTEXT`; with `CACHE_FIRST=1`, a larger `PROMPT_CACHE_GIB` can fund more, because it can cost the streams a whole window (issue 16); or lower the minimum |
 | An exact value (an id, a hash) copied wrong in a JSON reply on `ABLIT=1` | The Ablit weights' own error (issue 9): the published weights copy it right on the same engine and request, and the Ablit weights do too with thinking on. See [Ablit weights](#ablit-weights) |
 | `libtfvideo.so is required for video inputs` (HTTP 500 on a `video_url` part) | The default image builds no video runtime. Set `WITH_VIDEO=1` and `./start.sh restart` (it builds its own image tag); a server that already refused one video request keeps refusing until restarted |
 | Raw `<tool_call>name<arg_key>…</arg_key><arg_value>…</arg_value></tool_call>` text in an agent's reply (Hermes and others) | The client sent that turn without the tool the model called: no `tools`, `tool_choice: "none"` (an agent's final-summary turn after its iteration limit, typically), or a list without that tool. The server only turns calls to offered tools into `tool_calls`. Fix the client (raise its iteration limit, enable the toolset), or turn on the guard: [Hermes and other agents](#hermes-and-other-agents-the-tool-call-guard) |
@@ -376,6 +441,9 @@ these weights give their best results. One measured exception (issue 9): asked t
 `LANTERN-ca6241dd2684` in schema-constrained JSON, the Ablit weights drop a digit, with drafting on or off; the
 published weights copy it exactly on the same engine and request, and the Ablit weights do too with thinking on. For
 replies that must copy ids, hashes or numbers exactly, serve `ABLIT=0` or turn thinking on for those requests.
+DFlash2 accepts fewer drafts on these weights; measure them at your own memory settings before choosing a drafter.
+One pair (issue 17) saw drafting turn into a net loss at `local.sh.example`'s `PARALLEL=4 MEMORY_RESERVE_GIB=12`, and
+about 15% below the published weights (74.6% against 79.8% accepted) at the served `PARALLEL=8` with `CACHE_FIRST=1`.
 
 ## Credits
 
@@ -389,7 +457,7 @@ accounting are adapted from Mia's AI Lab's
 
 Patches 0103-0104 are ported from the lab's own [2x RTX PRO 6000 recipe](https://github.com/MiaAI-Lab/GLM-5.3-Flash-2x-RTX-PRO-6000-TensorFold).
 Full credits, including the authors of the carried upstream patches (Adam Hillson, ajensenwaud, Bizuayeu,
-SvangenStudios, with their names in each patch's `From:` line), are in [CREDITS.md](CREDITS.md). Required notices are
+SvangenStudios, with their names in each patch's `From:` line), are in [CREDITS.md](CREDITS.md). Patch 0109 is a backport of upstream #1411, and 0110 (KV sharding) is toward upstream #1431, both by Robert Wojciechowski ([@wojo](https://github.com/wojo), X [@rwojo](https://x.com/rwojo)). Required notices are
 in [NOTICE.md](NOTICE.md).
 
 ## License

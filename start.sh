@@ -32,7 +32,7 @@ URL="http://$API_HOST:$PORT"
 FIT_FILE="$STATE_DIR/context-fit.tsv"
 fit_key() {
   { printf '%s|' "$PATCHES_HASH" "$MODEL_DIR" "$WORKER" "$TP" "$PARALLEL" "$KV" "$KV_PAGES" "$DENSE" "$HEAD" "$VISION" "$VISION_MAX_IMAGES" \
-      "$DRAFTER" "$DRAFTER_BITS" "$MEMORY_RESERVE_GIB" "$PROMPT_CACHE_GIB" "$CACHE_FIRST" "$HOST_CACHE_GIB" "$ROCE" "$CONTEXT_MAX" "$SERVE_EXTRA_ARGS"
+      "$DRAFTER" "$DRAFTER_BITS" "$MEMORY_RESERVE_GIB" "$PROMPT_CACHE_GIB" "$CACHE_FIRST" "$HOST_CACHE_GIB" "$LEARN_GIB" "$KV_SHARD" "$ROCE" "$CONTEXT_MAX" "$SERVE_EXTRA_ARGS"
     [[ "$TP" == 2 ]] || printf '%s|' "$WORKER2"
   } | sha256sum | cut -c1-16
 }
@@ -112,6 +112,26 @@ case "$CHAT_TEMPLATE" in
   *) fail E_CONFIG 'CHAT_TEMPLATE must be auto, none or an absolute file path.' ;;
 esac
 [[ -z "$TEMPLATE_FILE" || -f "$TEMPLATE_FILE" ]] || fail E_CONFIG "Chat template not found: $TEMPLATE_FILE"
+# EFFORT_LINE=thinking: the served template is the chosen one (the checkpoint's own with VISION=0) with its effort line
+# set from reasoning_effort, which the engine passes with thinking on only (null with thinking off: prompt.zig), so a
+# thinking-off prompt no longer carries `<|system|>Reasoning Effort: Max`. Written to STATE_DIR every start; the base
+# line must be the one the checkpoint ships, else the start stops rather than serve a template it did not understand.
+if [[ "$CHAT_TEMPLATE" == auto && "$EFFORT_LINE" == thinking ]]; then
+  EFFORT_BASE=${TEMPLATE_FILE:-$MODEL_DIR/chat_template.jinja}
+  [[ -f "$EFFORT_BASE" ]] || fail E_CONFIG "Chat template not found: $EFFORT_BASE (EFFORT_LINE=thinking rewrites its effort line)."
+  [[ "$DRY_RUN" == 1 ]] || mkdir -p "$STATE_DIR"
+  python3 - "$EFFORT_BASE" "$STATE_DIR/chat_template.jinja" "$DRY_RUN" <<'PY' || fail E_CONFIG "EFFORT_LINE=thinking: $EFFORT_BASE has no effort line this recipe knows; set EFFORT_LINE=always or CHAT_TEMPLATE to a file."
+import sys
+base = "{%- set effective_reasoning_effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}"
+line = "{%- set effective_reasoning_effort = (reasoning_effort if reasoning_effort in ['low', 'high'] else 'max') if (reasoning_effort is defined and reasoning_effort is not none) else none -%}"
+src = open(sys.argv[1], encoding="utf-8").read()
+if src.count(base) != 1:
+    sys.exit(1)
+if sys.argv[3] != "1":  # DRY_RUN=1 checks the base and writes nothing
+    open(sys.argv[2], "w", encoding="utf-8").write(src.replace(base, line))
+PY
+  TEMPLATE_FILE="$STATE_DIR/chat_template.jinja"
+fi
 WORKER_TEMPLATE="$WORKER_STATE_DIR/chat_template.jinja"
 
 build_serve_args() {
@@ -131,6 +151,9 @@ build_serve_args() {
     [[ -z "$MTP_CONFIDENCE" ]] || SERVE_ARGS+=(--mtp-confidence "$MTP_CONFIDENCE")
   fi
   [[ -z "$PROMPT_CACHE_GIB" ]] || SERVE_ARGS+=(--prompt-cache-gib "$PROMPT_CACHE_GIB")
+  # LEARN_GIB: engine patch 0109 keeps the prompt states on disk too (rank 0's CACHE_DIR/learn holds every rank's part)
+  [[ "$LEARN_GIB" == 0 ]] || SERVE_ARGS+=(--learn-conversations --learn-dir /state/learn --learn-gib "$LEARN_GIB"
+    --learn-min-free-gib "$LEARN_MIN_FREE_GIB")
   read -r -a extra <<< "$SERVE_EXTRA_ARGS"
   SERVE_ARGS+=("${extra[@]}")
 }
@@ -141,7 +164,7 @@ declare -a PASS_ENV=()
 WORKER_ENV_FILE=''
 MANAGED_ENV=' HOME HF_HUB_OFFLINE CUDA_DEVICE_ORDER CUDA_VISIBLE_DEVICES TENSORFOLD_NO_UPDATE_CHECK TENSORFOLD_NO_LIVE
  TENSORFOLD_MEMORY_RESERVE_GIB TF_GLM_DENSE_BITS TF_GLM_HEAD_BITS TF_GLM_CLEAR_THINKING TF_GLM_RANK TF_GLM_WORLD TF_CUDA_DEVICE
- TF_KV_PAGES TF_GLM_CE_EXCHANGE TF_GLM_ABSORB_MMA TF_GLM_W8A8 TF_GLM_HOST_CACHE_GIB TENSORFOLD_PREFILL_SHARE TENSORFOLD_PREFILL_BUDGET TF_PROMPT_CACHE_FIRST
+ TF_KV_PAGES TF_GLM_CE_EXCHANGE TF_GLM_ABSORB_MMA TF_GLM_W8A8 TF_GLM_HOST_CACHE_GIB TENSORFOLD_PREFILL_SHARE TENSORFOLD_PREFILL_BUDGET TF_PROMPT_CACHE_FIRST TF_GLM_KV_SHARD
  TF_ROCE TF_ROCE_MAX_KB TF_ROCE_HCA TF_BIN TF_REPO TF_REF
  NCCL_COMM_ID NCCL_SOCKET_IFNAME NCCL_IB_HCA NCCL_IB_GID_INDEX NCCL_MIN_NCHANNELS NCCL_MAX_NCHANNELS '
 # The flags both ranks share. Everything that places a rank is added per rank, so the two fingerprints agree on the rest.
@@ -159,6 +182,8 @@ build_env_args() {
   [[ -z "$PREFILL_BUDGET" ]] || ENV_ARGS+=(-e "TENSORFOLD_PREFILL_BUDGET=$PREFILL_BUDGET")
   # CACHE_FIRST=1: engine patch 0108 sets PROMPT_CACHE_GIB aside before the streams' windows (both ranks alike)
   [[ "$CACHE_FIRST" != 1 ]] || ENV_ARGS+=(-e "TF_PROMPT_CACHE_FIRST=1")
+  # KV_SHARD=1: engine patch 0110 keeps each stream's latent rows on its owner rank (both ranks must agree)
+  [[ "$KV_SHARD" != 1 ]] || ENV_ARGS+=(-e "TF_GLM_KV_SHARD=1")
   # Variables you exported yourself. Rank 0 takes them by name, so no value is printed or put on a command line.
   # Rank 1 cannot: `docker run -e KEY` on the worker would read the worker's environment, where they are not set, and
   # the two ranks would then serve with different settings. Their values go to the worker in an env file instead
@@ -318,7 +343,7 @@ launch() {
   log "Ranks:"
   show_ranks
   if [[ "$DRY_RUN" != 1 ]]; then
-    mkdir -p "$RUN_LOG_DIR" "$CACHE_DIR/home"
+    mkdir -p "$RUN_LOG_DIR" "$CACHE_DIR/home" "$CACHE_DIR/learn"
     ln -sfn -- "$RUN_LOG_DIR" "$LOG_DIR/current"
   fi
   # Only the -e NAME=VALUE pairs cross as they are; the bare -e NAME ones become the env file below.
@@ -437,6 +462,42 @@ show_failure() {
     [[ -f "$f" ]] || continue
     printf '\n--- %s (last 15 lines) ---\n' "$f" >&2
     tail -n 15 -- "$f" >&2
+  done
+}
+
+# The device prompt cache a rank's startup line ("… N streams at once, …, a 9.7 GiB prompt cache; …") funds, in GiB:
+# 0 for "no prompt cache" or a cache in host memory, empty when the log has no startup line.
+funded_cache_gib() {
+  local line
+  line=$(grep -h 'streams at once' "$1" 2>/dev/null | tail -1) || true
+  [[ -n "$line" ]] || return 0
+  if [[ "$line" != *"GiB prompt cache in host memory"* && "$line" =~ ,\ a\ ([0-9][0-9.]*)\ GiB\ prompt\ cache ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  else
+    printf '0\n'
+  fi
+}
+# PROMPT_CACHE_MIN_GIB: both ranks stop before LIVE when a startup line funds less (the cap is not a floor, issue 16).
+check_cache_min() {
+  [[ -n "$PROMPT_CACHE_MIN_GIB" ]] || return 0
+  local r f got
+  collect_logs
+  for r in 0 1; do
+    f="$RUN_LOG_DIR/rank$r.log"
+    got=$(funded_cache_gib "$f")
+    if [[ -z "$got" ]]; then
+      if (( r == 0 )); then
+        stop_both
+        fail E_CACHE "PROMPT_CACHE_MIN_GIB=$PROMPT_CACHE_MIN_GIB: rank 0's log has no startup line (\"streams at once\"), so the start cannot be checked; both ranks are stopped. See $f."
+      fi
+      # Rank 1 follows rank 0's plan and prints no startup line on the pair: rank 0's line is the check.
+      continue
+    fi
+    if ! at_least "$got" "$PROMPT_CACHE_MIN_GIB"; then
+      stop_both
+      fail E_CACHE "Rank $r funds a $got GiB prompt cache, under PROMPT_CACHE_MIN_GIB=$PROMPT_CACHE_MIN_GIB; both ranks are stopped. The cache is what the room leaves, capped by PROMPT_CACHE_GIB: lower PARALLEL or CONTEXT, or with CACHE_FIRST=1 try a larger PROMPT_CACHE_GIB (it can cost the streams a whole window). See $f."
+    fi
+    log "Prompt cache: rank $r funds $got GiB (PROMPT_CACHE_MIN_GIB=$PROMPT_CACHE_MIN_GIB)."
   done
 }
 
@@ -608,6 +669,7 @@ if [[ "$DRY_RUN" != 1 ]] && ! wait_ready; then
     wait_ready && break
   done
 fi
+[[ "$DRY_RUN" == 1 ]] || check_cache_min
 start_memguard
 finish_start
 if [[ "$DRY_RUN" != 1 ]]; then

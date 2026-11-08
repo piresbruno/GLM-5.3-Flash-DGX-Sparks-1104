@@ -106,3 +106,16 @@ Observed 119.08 ms/round, 2.16 total tokens. Trace prices: shared forward at ~8.
 76.6 + drafter 9.2 -> ~86 accounted; ~33 ms of exchange/sampling/host on top (TP2's unaccounted
 part was ~10). The sibling's whole 4-stream round must land near 70-90 ms to hit its measured
 throughput; the fork needs the drafter pass halved (L2) and its forward fixed cost down (L7).
+
+### TF_GLM_DRAFT_RULE=tpm leg (TF_GLM_VERIFY_MS=51.19,3.34,9.19 from the TP3 fit; harness dec.py)
+
+| streams | baseline (cut 0.7) | tpm | delta |
+| ---: | ---: | ---: | ---: |
+| 1 | (see dec-tp3-trace.json) | **39.9** (round 52.9, tok/round 2.19, accept 0.56, drafted 2.1) | |
+| 2 | (see dec-tp3-trace.json) | **59.3** (round 68.5) | |
+| 4 | 68.6 (round 119.1, drafted/round 3.42, accept 0.34) | **80.2** (round 92.5, drafted/round 1.39, accept 0.73) | **+17%** |
+
+The round accounting closes: 4 streams x 2.4 rows = 9.6 total rows -> forward 79.9 + drafter 9.2 ~=
+the observed 92.5. The tpm rule at the TP3-measured prices offers shallower windows at concurrency
+and lands 73% of them; TP3 now matches the fork's own TP2 at 1 stream (39.9 vs ~38.4) and 4 streams
+(80.2 vs 79-81) on the harness.

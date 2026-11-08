@@ -148,3 +148,18 @@ tok/s only; the fork's numbers are unchanged by the patch.) Gap at equal work: -
 shared round above the sibling's implied line), the drafter pass 9.19 vs 3.36 ms, and the sibling's
 deeper drafts landing more (its rule is a 0.3-threshold selector; the fork's tpm at these prices
 offers ~1.4 drafts/stream/round at 4 streams and lands 73%).
+
+### TF_GLM_DFLASH2_Q32=1 on top of tpm (fork TP3)
+
+39.7 / 56.7 / 79.1 / **129.3** at 1/2/4/8 against tpm's 39.9 / 59.3 / 80.2 — flat within spread
+(2-stream -4% is inside its 2.6% spread). The 32-group drafter does not lift acceptance once the
+rule offers only the paying depth. First fork 8-stream harness number: 129.3 against the sibling's
+149-179 (its two boots read 178.6 and 148.9 at 8 streams; 4% spread on the second).
+
+### Knob conclusion
+
+On knobs alone the fork's TP3 reaches fork-TP2 parity on the harness (39.9/59.3/80.2 vs TP2's
+~38.4/54/79-81) and stays -22..-26% behind the sibling at 1-4 streams. The remaining gap is engine
+work, not settings: the shared forward's fixed cost (~24 ms/round above the sibling's implied line),
+the drafter pass (9.19 vs 3.36 ms — the full-MLP drafter at world != 2, patch 0102), and the
+sibling's deeper drafts landing (its 0.3-threshold selector vs the fork's cost-aware tpm).

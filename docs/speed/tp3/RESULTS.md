@@ -183,3 +183,16 @@ the agents' ~10K-token prefills, not cache misses — the next lever there is
 `TENSORFOLD_PREFILL_BUDGET` (the fork's analogue of the sibling's 200 ms fill slices), untested.
 LEARN_GIB (restart/eviction survival) is documented on the pair in the README; the TP3-specific
 check (each rank writes its part) still needs its own session.
+
+### NCCL_CHANNELS=16 (on the full measured profile: tpm + Q32 + CACHE_FIRST)
+
+39.7 / 56.5 / 78.6 / 127.9 at 1/2/4/8 — flat against the channels-8 boot (39.7 / 56.7 / 79.1 /
+129.3). Transport knob closed; the L3 legs are exhausted with the L1/L2/L6 verdicts above.
+
+## Phase 3 conclusion
+
+Knob phase complete. The measured TP=3 profile (README, CHANGELOG, local.sh.example): tpm with the
+TP3 verify costs, CACHE_FIRST=1 PROMPT_CACHE_GIB=12 — TP=3 at fork-TP2 parity, -61% agentic replay
+wall, -22..-26% decode and -21% prefill against the sibling engine at equal work. The remainder is
+L2 (shard the drafter's full MLP at world != 2; ~+5%, bounded) and L7 (the verify forward's fixed
+cost, ~16 ms above the sibling's at one row — the only path to its decode numbers).

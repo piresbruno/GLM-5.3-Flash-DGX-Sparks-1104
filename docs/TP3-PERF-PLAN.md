@@ -37,14 +37,23 @@ Prefill: 2,000.6 / 2,000.4 / 2,064.2 / 2,003.6 / 1,881.7 / 1,654.5 tok/s at 8,21
 32,790 / 65,560 / 131,094 / 262,169 tokens. Its 2x numbers are 60.4 / 79.2 / 89.5 / 108.8 tok/s and
 1,952 / 1,974 / 1,979 / 1,943 / 1,838 / 1,642 tok/s.
 
-**Target: match or beat the sibling's TP3 row** (77.6 single, 146.2 at four, prefill ~2,000 tok/s).
-Floor: the sibling's 2x row (60.4 / 108.8, prefill ~1,950).
+**Target: match or beat the sibling's TP3 row as-is** (`PARALLEL=8`, `COMM=nccl`): 65.7 single,
+121.8 at four, 166.0 at eight, prefill ~2,000 tok/s. The sibling's more-often-quoted 77.6 / 146.2
+rows are a **different configuration** (`PARALLEL=4`, another boot; the sibling's own README warns
+"compare its rows with each other rather than with the table above, which another boot measured") —
+and its current as-is `local.sh` adds the v1.10 optional bundle (`SPILL_GIB=32`,
+`TF_GLM_KEPT_BYTES_GIB=4`, `MAX_QUEUED=2`, `TF_GLM_LOOP_GUARD=1`, `TF_GLM_EXL3_DEC_ORDER=1`) that
+neither boot had. If the PARALLEL=4 profile is wanted as the target, pin the sibling leg to
+`PARALLEL=4` and the v1.10 bundle off; otherwise the as-is profile is the target. Floor: the
+sibling's 2x row (60.4 / 108.8, prefill ~1,950).
 
 ### Fairness caveats
 
 1. **Dense width.** The sibling's TP3 numbers are `DENSE=q4`; this fork's default is `DENSE=q8` and
-   its README says q4 dense is rejected on quality. Measure both widths and report the quality gate
-   separately.
+   its README says q4 dense is rejected on quality. The sibling's `DENSE` accepts only `q4`, `fp8`
+   or `bf16` — there is **no q8** on the sibling (its `scripts/config.sh`), so the cross-engine
+   comparison can only be at q4 (the target's width) or fp8; the q8 quality baseline is
+   fork-internal only.
 2. **Clocks.** The sibling's README caps the GPU clocks at 2,200 MHz; this fork's official numbers
    do not state a cap. Pin the same clock policy for both.
 3. **Harness.** sparkDash only: same version, prompts, temperature (0.7), thinking (on),
@@ -85,8 +94,12 @@ near 38-40 ms, ~52-55 tok/s. Both are below the target, so TP3 setup alone is no
 depth and the drafter pass are the levers.
 
 The fork's draft rule is `cut` at confidence 0.7, yielding 2.07 tokens/round at four streams. The
-sibling's engine yields 2.34-2.47 at the same round time. At TP3 a verify row is cheaper, so a
-deeper window should pay; the `cut` rule does not read costs, while `tpm` does.
+engine measured at 2.34-2.47 tokens/round at the same 102-105 ms is **spark1+2 (the GB10 recipe's
+zig v1.0.7 branch, TP=2)** — a third engine, not the sibling; the sibling's own sampled decode at
+four streams is 68-71 tok/s in this fork's README comparison, and no sibling tokens/round is
+recorded here. The tokens/round gap the plan argues from belongs to the v1.0.7 Zig branch (which
+L7 names). At TP3 a verify row is cheaper, so a deeper window should pay; the `cut` rule does not
+read costs, while `tpm` does.
 
 ## 4. Levers, ranked
 
@@ -119,14 +132,18 @@ deeper window should pay; the `cut` rule does not read costs, while `tpm` does.
 ### L4. Prefill
 
 - `TF_GLM_PREFILL_REDUCE` split / ring / gather; `TF_GLM_PROMPT_PAIR` 0 / 1;
-  `TF_GLM_OVERLAP_PIECES` 1 / 3; `CE_EXCHANGE` 0 / 1; `PREFILL_BUDGET`; `PREFILL_SHARE`.
+  `TF_GLM_OVERLAP_PIECES` 1 / 3; `PREFILL_BUDGET`; `PREFILL_SHARE`. (`CE_EXCHANGE` needs CUDA IPC
+  between ranks, which does not exist across Sparks — dead at TP2-across-hosts and TP3 both; not a
+  lever here.)
 - The 4,096-row chunk (0094/0095) and `ABSORB_MMA=1` are on; `W8A8=0` stays off on quality.
 - Target: >= 2,000 tok/s at 32K, >= 1,880 at 128K.
 
 ### L5. Memory and concurrency
 
-- `PARALLEL` 4 / 8; `CONTEXT` auto / 1M / 512K; `KV_SHARD` 0 / 1;
-  `CACHE_FIRST=1 PROMPT_CACHE_GIB=6`; `MEMORY_RESERVE_GIB`; `PROMPT_CACHE_MIN_GIB`.
+- `PARALLEL` 4 / 8; `CONTEXT` auto / 1M / 512K; `CACHE_FIRST=1 PROMPT_CACHE_GIB=6`;
+  `MEMORY_RESERVE_GIB`; `PROMPT_CACHE_MIN_GIB`. `KV_SHARD=1` is a **TP2-only lever**: patch 0110
+  refuses it past two ranks (`KvShardNeedsTwoRanks`), so it belongs on the fork's TP2 path, or
+  Phase 4 needs a code change generalizing the sharding to three parts first.
 - Watch rank 0 (HTTP + vision tower) free memory and the 2.5 GiB memguard floor.
 - The sibling used `KV_POOL_GIB=22`, `MEMORY_RESERVE_GIB=18.3`; this fork's `CONTEXT=auto` sizes
   from the tightest rank.
@@ -168,7 +185,7 @@ candidate boots to expose drift.
 | prefill-gather | `TF_GLM_PREFILL_REDUCE=gather` | Prefill on a triangle |
 | no-pair | `TF_GLM_PROMPT_PAIR=0` | Paired prompt steps |
 | parallel-4 | `PARALLEL=4` | Arena vs shared-row budget |
-| kv-shard | `KV_SHARD=1 CACHE_FIRST=1 PROMPT_CACHE_GIB=6` | Pool size vs decode cost |
+| kv-shard | `KV_SHARD=1 CACHE_FIRST=1 PROMPT_CACHE_GIB=6` (fork TP2 only; refuses at TP3) | Pool size vs decode cost |
 | q4 | `DENSE=q4` | Speed/quality tradeoff |
 
 ## 6. Correctness gates
@@ -198,11 +215,13 @@ Merge, tests, branch state. No code changes yet.
 3. **This fork TP2.** Set `PORT=8081` in `scripts/local.sh` (or update sparkDash to `8020`),
    `./start.sh`, same measurements, save as `baseline-fork-tp2`.
 4. **This fork TP3.** `./start-tp3.sh`, same measurements, save as `baseline-fork-tp3`.
-5. **Gate.** Fork TP2 >= sibling TP2 at equal dense width and quality. If it is behind, stop and
-   decide: port engine improvements, adjust the target, or use the sibling's engine for TP3.
+5. **Gate.** Fork TP2 >= sibling TP2 at equal dense width (q4 — the sibling has no q8 — and equal
+   quality). If it is behind, stop and decide: port engine improvements, adjust the target, or use
+   the sibling's engine for TP3.
 
-Interleave boots (sibling, fork, sibling, fork) to control thermal and clock drift. Run q8 and q4
-for both engines; q8 is the quality baseline, q4 is the speed comparison.
+Interleave boots (sibling, fork, sibling, fork) to control thermal and clock drift. The fork runs
+q8 and q4; the sibling runs q4 only (its `DENSE` has no q8), so the cross-engine gate is at q4 and
+the fork's q8 is its own quality baseline.
 
 ### Phase 2 — Agentic workload profile
 
@@ -235,7 +254,8 @@ Test the fork's cache features on the agentic replay:
 
 - `CACHE_FIRST=1 PROMPT_CACHE_GIB=12` (long-session setting) vs off.
 - `LEARN_GIB=30` for eviction/restart.
-- `KV_SHARD=1 CACHE_FIRST=1 PROMPT_CACHE_GIB=6` for pool size.
+- `KV_SHARD=1 CACHE_FIRST=1 PROMPT_CACHE_GIB=6` for pool size — **TP2 only** (patch 0110 refuses
+  `world != 2`); at TP3 it would need the sharding generalized to three parts (a code change).
 - `PROMPT_CACHE_MIN_GIB` to enforce a floor.
 
 Metrics: follow-up TTFT, cached tokens, prefill tokens avoided, decode unchanged, memory, startup
@@ -256,11 +276,16 @@ path unchanged.
 2. **Sibling re-baseline execution.** The image, weights and `local.sh` are present, so it is
    feasible. Confirm the sibling's `start.sh` works with the current `local.sh` and the three
    Sparks; its `PORT=8081` matches sparkDash.
-3. **Dense width.** q4 vs q8. Decision: measure both; q8 is the quality baseline, q4 is the speed
-   comparison. If q4 fails the quality gate, restate the target at equal quality.
-4. **TP2 gate outcome.** If the fork's TP2 is behind the sibling's, decide: port engine
-   improvements, adjust the target, or use the sibling's engine for TP3.
-5. **Port alignment.** Sibling `8081`, fork `8020`. Set the fork to `8081` for the benchmark or
+3. **Dense width.** The sibling has no q8, so the cross-engine gate is at q4; the fork's q8 is its
+   own quality baseline. If the fork's q4 fails the quality gate, the cross-engine comparison must
+   run at fp8 or the target restated at equal quality.
+4. **TP2 gate outcome.** Per the fork's README the fork leads the sibling at TP2 sampled; the gate
+   is still worth running as-is on this kit, but if it fails decide: port engine improvements,
+   adjust the target, or use the sibling's engine for TP3.
+5. **Target row config.** The as-is sibling profile (`PARALLEL=8`, v1.10 bundle) is the default
+   target (65.7 / 121.8 at four / 166.0 at eight). Pinning the published 77.6 / 146.2 rows instead
+   means running the sibling at `PARALLEL=4` with the v1.10 bundle off — pick one before Phase 1.
+6. **Port alignment.** Sibling `8081`, fork `8020`. Set the fork to `8081` for the benchmark or
    update sparkDash's `llmPorts`.
 
 ## 9. Runbook
@@ -340,8 +365,12 @@ pass.
 
 - **q4 vs q8.** The target is measured at q4; the fork defaults to q8. If q4 fails the quality gate,
   the target must be restated at equal quality.
-- **Engine gap.** The fork's 2x decode is behind the sibling's; TP3 scaling may not close it. If the
-  baseline TP3 is below the sibling's 2x row, the problem is the engine, not TP3 setup.
+- **Engine gap.** Per this fork's README, the fork **leads** the sibling at TP2 (39.1/75-78 tok/s
+  sampled against the sibling engine's 29.6/68-71); it trails only the non-sibling zig v1.0.7
+  branch, and only under greedy decoding (89-95 against 79-81 at four streams). The real risk: TP3
+  scaling may not close the gap to the v1.0.7 branch's decode, and the sibling's TP3 baseline is
+  unmeasured on this kit. If the fork's TP3 lands below the sibling's as-is row, the problem is
+  scaling or the drafter, not TP3 setup.
 - **Drafter at TP3.** The full MLP width is a known limitation; sharding it is a deep change.
 - **NCCL over the triangle.** The sibling also used NCCL at TP3, but the exchange patterns differ.
 - **Downtime.** The ancestor 2x service and the three Sparks are unavailable for the duration.

@@ -74,3 +74,35 @@ answer came back clean at q4 and rambled at q8 in this one sample (anecdote, not
   reads at 3-rank shard widths the GB10 cost tables never measured).
 - The fork's TP3 prefill being flat against its own TP2 while the sibling's gains +24% points at
   the prompt-chunk exchange path (comm3/prefill3) as a second suspect.
+
+## Phase 3 first legs (2026-11-08, fork TP3 q8 defaults unless noted)
+
+### Trace leg (TF_GLM_DFLASH2_TRACE=1, FORCE=1..8, TF_GLM_PROF=1; 2,428 records, docs/speed/trace-tp3-q8-forced.json)
+
+- Lone verify: **37.57 + 4.68 ms/row** (r2 0.9948 on medians); drafter pass 6.82 ms.
+- Shared forward: **51.19 + 3.34 ms/row** (total rows, r2 0.989); drafter pass 9.19 ms shared.
+- Landing by chain position: 0.711 / 0.650 / 0.464 / 0.464 / 0.294 / 0.250 (pos 1..6).
+- Fork TP2 lines for comparison: lone 38.73 + 5.68 (block 5.92), shared 47.38 + 5.05 (0096/0097).
+  Sibling TP3 (its startup line): lone 21.9 -> 50.0 at 8 rows, block 3.36.
+- **The fork's 1-row forward did not get cheaper with the third rank** (37.6 at TP3 vs 38.7 at TP2)
+  although TP3 runs NCCL everywhere: the fixed forward cost is not transport, it is the fork's own
+  per-forward engine overhead, ~16 ms above the sibling's at 1 row.
+
+### DRAFTER=none leg (harness dec.py and sparkDash)
+
+- Harness: 27.5 tok/s at 1 stream (round 35.6 ms), and **27.4 aggregate at 2 AND 4 streams**
+  (rounds 71.9 / 144.5 ms — exactly linear).
+- sparkDash: prose 27.5 / 27.3 / 27.2 / 27.1 at 1/2/4/8. Flat.
+- **Without drafts the engine runs each stream's 1-row verify serially; the shared-window path
+  exists only for drafted windows.** The drafter is what gives the fork any concurrency at all
+  (68.6 harness tok/s at 4 streams with drafts vs 27.4 without) — so the lever is not "drop the
+  drafter" but "make drafts pay at TP3": shallower windows at concurrency, a cheaper drafter pass
+  (9.19 vs the sibling's 3.36 — patch 0102 holds the drafter's full MLP width at world != 2), and
+  the fork's forward fixed cost.
+
+### Round budget at 4 streams (fork TP3 q8, harness)
+
+Observed 119.08 ms/round, 2.16 total tokens. Trace prices: shared forward at ~8.6 total rows
+76.6 + drafter 9.2 -> ~86 accounted; ~33 ms of exchange/sampling/host on top (TP2's unaccounted
+part was ~10). The sibling's whole 4-stream round must land near 70-90 ms to hit its measured
+throughput; the fork needs the drafter pass halved (L2) and its forward fixed cost down (L7).

@@ -1,0 +1,14 @@
+=== fork-tp3-q8-nodraft 2026-11-08T01:33:44Z ===
+--- dgx-1
+2190 MHz, [N/A], 49, 10.85 W, 95 %
+               total        used        free      shared  buff/cache   available
+Mem:             121         109           7           0           7          12
+--- piresbruno@10.100.112.1
+2190 MHz, [N/A], 46, 9.36 W, 0 %
+               total        used        free      shared  buff/cache   available
+Mem:             121          97          16           0           8          24
+--- piresbruno@10.100.116.2
+2190 MHz, [N/A], 48, 8.98 W, 0 %
+               total        used        free      shared  buff/cache   available
+Mem:             121          97          17           0           7          23
+--- engine startup line (this host)

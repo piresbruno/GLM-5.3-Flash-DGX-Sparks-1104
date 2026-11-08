@@ -163,3 +163,23 @@ On knobs alone the fork's TP3 reaches fork-TP2 parity on the harness (39.9/59.3/
 work, not settings: the shared forward's fixed cost (~24 ms/round above the sibling's implied line),
 the drafter pass (9.19 vs 3.36 ms — the full-MLP drafter at world != 2, patch 0102), and the
 sibling's deeper drafts landing (its 0.3-threshold selector vs the fork's cost-aware tpm).
+
+## Phase 2/4: the agentic cache legs (4 agents x 8 turns, shared system+tools prefix,
+## 1.3-14K fresh tool-result tokens a turn, greedy, thinking off, 64-token replies;
+## harness docs/speed/tp3/agentic-replay.py, raw JSON alongside)
+
+| | cache off (default funding: 0.9 GiB) | CACHE_FIRST=1 PROMPT_CACHE_GIB=12 (12.0 GiB) |
+| --- | ---: | ---: |
+| wall, 32 requests | 699.1 s | **273.7 s (-61%)** |
+| mean cached share | 34% | **67%** |
+| cached p50 at ~55K prompts (turn 8) | **4,096** (the system grid point only) | **49,152** (12x) |
+| TTFT p50, 10K+-new bucket | 49.8 s | **32.2 s (-35%)** |
+| KV pool | 10,245 pages (5.25M tokens) | 6,607 pages (3.38M tokens) |
+
+The default funding keeps only the first 4,096-row grid point (the shared system block) of a
+growing agent history; every turn re-prefills the rest. CACHE_FIRST=1 keeps the growing histories
+resident and cuts the replay wall time by 61%. The residual 32 s TTFT is concurrency queueing on
+the agents' ~10K-token prefills, not cache misses — the next lever there is
+`TENSORFOLD_PREFILL_BUDGET` (the fork's analogue of the sibling's 200 ms fill slices), untested.
+LEARN_GIB (restart/eviction survival) is documented on the pair in the README; the TP3-specific
+check (each rank writes its part) still needs its own session.

@@ -132,3 +132,19 @@ TODO: re-run the sparkDash tpm leg after the harness A/B is settled.
 
 dec.py against the sibling TP3 (LOADS=1,2,4,8) gives its round ms, tok/round and acceptance on the
 fork's fixed prompts — the exact apples-to-apples the tuning needs.
+
+### The missing control: sibling TP3 on the fork's harness (dec.py, greedy thinking off, fixed prompts)
+
+| streams | sibling TP3 | fork TP3 tpm | fork TP3 cut |
+| ---: | ---: | ---: | ---: |
+| 1 | **54.0** | 39.9 | ~39 |
+| 2 | **76.2** | 59.3 | 50.1 |
+| 4 | **102.4** | 80.2 | 68.6 |
+| 8 | **178.6** | (pending) | (pending) |
+
+(The sibling's streams carry no round stats — `docs/dec.py` now tolerates their absence and reports
+tok/s only; the fork's numbers are unchanged by the patch.) Gap at equal work: -26% at 1 stream,
+-22% at 4. Decomposition from the measured lines: the fork's shared forward fixed cost (~24 ms per
+shared round above the sibling's implied line), the drafter pass 9.19 vs 3.36 ms, and the sibling's
+deeper drafts landing more (its rule is a 0.3-threshold selector; the fork's tpm at these prices
+offers ~1.4 drafts/stream/round at 4 streams and lands 73%).

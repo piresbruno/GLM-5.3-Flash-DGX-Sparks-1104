@@ -146,7 +146,7 @@ def sweep(label):
                            "sum_rounds": sum(x for x in rd if x) if rd else None,
                            "shas": [o["token_sha"] for o in good],
                            "cached": [o["cached"] for o in good]})
-            m = lambda v: (statistics.mean([x for x in v if x is not None]) if any(x is not None for x in v) else None)
+            m = lambda v: (statistics.mean([x for x in v if x is not None]) if any(x is not None for x in v) else float("nan"))
             print(f"  {n} stream(s) trial {t+1}: {tot:6.1f} tok/s total, {tot/n:5.1f}/stream  "
                   f"tok {tok:4d} rounds {sum(x for x in rd if x):4d}  "
                   f"round {statistics.mean(rms) if rms else float('nan'):5.1f} ms  "

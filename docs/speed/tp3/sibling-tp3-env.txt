@@ -1,0 +1,18 @@
+=== sibling-tp3 2026-11-08T01:05:00Z ===
+--- dgx-1
+2190 MHz, [N/A], 48, 8.85 W, 0 %
+               total        used        free      shared  buff/cache   available
+Mem:             121         111           6           0           6          10
+--- piresbruno@10.100.112.1
+2190 MHz, [N/A], 47, 7.76 W, 0 %
+               total        used        free      shared  buff/cache   available
+Mem:             121          99          12           0          11          22
+--- piresbruno@10.100.116.2
+2190 MHz, [N/A], 47, 8.86 W, 0 %
+               total        used        free      shared  buff/cache   available
+Mem:             121          99          17           0           6          21
+--- engine startup line (this host)
+[tensorfold] CUDA rank 0 startup estimate 70.21 GiB within 93.63 GiB; native 1048576, allocated prompt/reply window 1048576, cache slots 1048592
+[tensorfold] L2 prefetch in decode windows (bulk, up to 8 MiB a site): a 45 sites 8.0 MiB, f 45 sites 8.0 MiB, o 45 sites 6.6 MiB
+[tensorfold] verify windows up to 16 rows, CUDA graphs for 1, 2, 3, 4, 5, 6, 7, 8, 16 rows (TF_GLM_MAX_ROWS, TF_GLM_WIDE_GRAPHS); copies from the reply match 16 tokens (TF_GLM_COPY_REPLY_MATCH)
+[tensorfold] --parallel 8: up to 8 requests decode together, their caches in one pool of 4397056 tokens (each up to 1048576), their verify windows 64 rows together (TF_GLM_MULTI_WINDOW); DFlash2 drafts, prompt chunks of 2048 rows while others decode (TF_GLM_FILL_ROWS, TF_GLM_FILL_SHARE 0.5); waiting prompts share prompt chunks (TF_GLM_MULTI_PREFILL); sampler streams, depth policy, async messages off, lone stream on the one-stream graphs off; prompt layer slices target 200 ms

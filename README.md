@@ -111,6 +111,43 @@ the 2x recipe this fork comes from qualified TP=3 on three GB10s of this same ki
 and 108.8 → 146.2 for four against its two-Spark pair, prefill about the same. This fork's kernels are ahead of that
 ancestor's; measure your own numbers before trusting any of them.
 
+Measured on this kit against the sibling recipe re-baselined the same day (2026-11-08, sparkDash and
+the fork's fixed-prompt harness; the full record is
+[docs/speed/tp3/RESULTS.md](docs/speed/tp3/RESULTS.md)):
+
+- The sibling engine (TensorFold v0.6.0 Python, `DENSE=q4`, `COMM=nccl`) reproduces its published
+  as-is table within 1-3%: 65.7 / 89.1 / 125.1 / 164.2 tok/s of aggregate prose at 1/2/4/8 streams,
+  prefill ~2,270 tok/s at 32K. This fork at its defaults measures 47.1 / 70.1 / 93.3 / 123.2
+  (`DENSE=q8`) and 52.9 / 71.6 / 99.9 / 129.2 (`DENSE=q4`): -19..-21% decode and -21% prefill at
+  equal work, +11% code at one stream. Fork TP=2 at `DENSE=q4` is within -4% of the sibling's TP=2
+  at 1-4 streams and -14% at eight.
+- **The measured TP=3 profile** (no engine change): `TF_GLM_DRAFT_RULE=tpm` with the TP=3-measured
+  `TF_GLM_VERIFY_MS=51.19,3.34,9.19` (fit by `docs/trace.py` over a forced-width run) is +17%
+  aggregate at four streams (round 119 -> 92.5 ms) and brings TP=3 to this fork's own TP=2 parity:
+  39.9 / 59.3 / 80.2 / 129.3 tok/s at 1/2/4/8 on the harness. `TF_GLM_DFLASH2_Q32=1` and the NCCL
+  channel count are flat. `DRAFTER=none` collapses to ~27 tok/s at every concurrency — the shared
+  verify windows exist only for drafted rounds, so the drafter is load-bearing at TP=3.
+- **The agentic cache is the big lever**: with `CACHE_FIRST=1 PROMPT_CACHE_GIB=12`, a 4-agent x
+  8-turn replay (shared system+tools prefix, 1.3-14K fresh tool tokens a turn) re-runs in 274 s
+  against 699 s at the default funding (-61%). The default cache keeps only the first 4,096-row grid
+  point of a growing history (cached p50 4,096 of a ~55,000-token prompt, TTFT p50 50 s); cache
+  first holds the histories (cached p50 49,152, TTFT -35%). `LEARN_GIB` adds restart/eviction
+  survival ([Memory](#memory-on-a-128-gb-unified-spark)).
+- What remains is engine work, not settings: the drafter's pass costs 9.2 ms a shared round at TP=3
+  against the sibling's 3.4 (patch 0102 holds the drafter's full MLP width a rank past two ranks),
+  and this fork's verify forward's fixed cost is ~16 ms above the sibling's at one row (37.6 vs
+  21.9 ms) and did not drop when the third rank replaced RoCE with NCCL.
+
+The measured profile in `scripts/local.sh` (the `TF_*` ones need `export`: they reach both ranks by
+name):
+
+```bash
+export TF_GLM_DRAFT_RULE=tpm
+export TF_GLM_VERIFY_MS=51.19,3.34,9.19
+CACHE_FIRST=1
+PROMPT_CACHE_GIB=12
+```
+
 - **Cabling.** A triangle, one direct CX7 cable per pair, each cable its own subnet: both QSFP ports of a Spark are
   used, each toward one peer, wired as a directed ring (a Spark's port 0 to the next Spark's port 1; a mirrored ring
   leaves one pair NCCL cannot connect). A start refuses two ranks without a common subnet.

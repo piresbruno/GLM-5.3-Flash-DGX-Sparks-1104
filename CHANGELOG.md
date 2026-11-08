@@ -1,5 +1,19 @@
 # Changelog
 
+- **2026-11-08** -- the three-Spark kit measured against the sibling recipe re-baselined the same day
+  (sparkDash + the fixed-prompt harness; [docs/speed/tp3/RESULTS.md](docs/speed/tp3/RESULTS.md)): the
+  sibling's published as-is table reproduces within 1-3%; this fork's TP=3 at its defaults is
+  -19..-21% decode and -21% prefill against it at equal work, and wins code at one stream (+11%).
+  Measured wins, shipped as settings with no engine change: `TF_GLM_DRAFT_RULE=tpm` with the TP=3-measured
+  `TF_GLM_VERIFY_MS=51.19,3.34,9.19` (+17% aggregate at four streams, round 119 -> 92.5 ms; TP=3
+  reaches this fork's own TP=2 parity), and the agentic profile `CACHE_FIRST=1 PROMPT_CACHE_GIB=12`
+  (a 4-agent x 8-turn replay re-runs in 274 s against 699 s; the default cache keeps only the first
+  4,096-row grid point of a growing history, cached p50 4,096 of ~55,000). Flat: `TF_GLM_DFLASH2_Q32=1`,
+  the NCCL channel count. `DRAFTER=none` collapses to ~27 tok/s at every concurrency: the shared
+  verify windows exist only for drafted rounds. The remaining decode gap is engine work (the
+  drafter's pass 9.2 vs 3.4 ms at TP=3; the verify forward's fixed cost 37.6 vs 21.9 ms at one row,
+  unchanged RoCE -> NCCL). `docs/dec.py` reports tok/s-only when a backend publishes no round stats
+  (the sibling's streams carry none). README: the measured TP=3 profile and its record.
 - **2026-11-06** -- three Sparks, experimental: `./start-tp3.sh` serves `TP=3` on a triangle of direct CX7 cables
   (one per pair, both QSFP ports of a Spark used, each cable its own subnet). The recipe generalizes to a worker
   list (`WORKER2`, `WORKER_WEIGHTS2`/`NFS_SERVER2`, `FABRIC_PEER2`): checks, the image ship, the weights, the

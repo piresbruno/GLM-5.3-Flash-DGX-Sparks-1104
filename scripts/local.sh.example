@@ -9,6 +9,12 @@ WORKER=zurih@10.0.34.4        # the worker's address on the Sparks' direct link 
 # FABRIC_PEER=10.0.34.4       # the worker's address on the link (found from the route to WORKER when empty)
 # NCCL_SOCKET_IFNAME=         # this Spark's link netdev (found when empty)
 # TF_ROCE_HCA=                # RDMA devices for the link (found when empty; a Spark's QSFP port gives two)
+# The measured TP=3 profile (2026-11-08; README "Three Sparks (experimental)", docs/speed/tp3/RESULTS.md).
+# The TF_* ones need export: they reach both ranks by name.
+# export TF_GLM_DRAFT_RULE=tpm
+# export TF_GLM_VERIFY_MS=51.19,3.34,9.19
+# CACHE_FIRST=1
+# PROMPT_CACHE_GIB=12
 PORT=8020
 
 # --- weights ---------------------------------------------------------------------------------------------------------

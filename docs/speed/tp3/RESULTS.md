@@ -119,3 +119,16 @@ The round accounting closes: 4 streams x 2.4 rows = 9.6 total rows -> forward 79
 the observed 92.5. The tpm rule at the TP3-measured prices offers shallower windows at concurrency
 and lands 73% of them; TP3 now matches the fork's own TP2 at 1 stream (39.9 vs ~38.4) and 4 streams
 (80.2 vs 79-81) on the harness.
+
+### tpm on sparkDash (one boot, T=0.7 thinking on, q8)
+
+prose 48.1 / 70.0 / 91.6 / 121.4 at 1/2/4/8 against the q8 cut baseline's 47.1 / 70.1 / 93.3 / 123.2
+— flat within one-boot noise, and code 1-stream +21% (66.4 vs 54.8). The harness (+17% at 4) and
+sparkDash disagree: the harness is fixed-prompt greedy with 0.1-0.6% noise floors, sparkDash is
+sampled thinking-on with no repeats — the harness is the gate currency, sparkDash the public table.
+TODO: re-run the sparkDash tpm leg after the harness A/B is settled.
+
+### Missing control: the sibling's TP3 on the same harness (running)
+
+dec.py against the sibling TP3 (LOADS=1,2,4,8) gives its round ms, tok/round and acceptance on the
+fork's fixed prompts — the exact apples-to-apples the tuning needs.

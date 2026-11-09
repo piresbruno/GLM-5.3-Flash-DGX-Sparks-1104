@@ -1,5 +1,17 @@
 # Changelog
 
+- **2026-11-09** -- engine patch 0111: the drafter's MLP shard across every rank. `dflash_load` splits
+  FF/world at world >= 2 (12288/3 = 4096 a rank at TP=3; at two ranks the split is byte-identical to
+  before), the block pass gathers each rank's fp32 partials of down through the world-generic
+  allGather, and `df_sum2` sums w partials in rank order — at w=2 the same two operands in the same
+  order, so the two-rank path's bits are unchanged. Measured at TP=3 ([docs/speed/tp3/RESULTS.md](docs/speed/tp3/RESULTS.md)):
+  the drafter pass 9.19 -> 7.03 ms shared (6.82 -> 4.72 lone), the drafter's device footprint
+  0.93 -> 0.44 GiB a rank, the 4-stream round 92.5 -> 87.0 ms; the harness reads 42 / 61 / 85-87 /
+  140 tok/s at 1/2/4/8 (+6-8%), the contract corpus drafted-vs-undrafted IDENTICAL. With the
+  settings profile (`tpm` + the TP=3 verify costs + the cache-first agentic cache), fork TP=3 is
+  -22% decode against the re-baselined sibling at four streams and -6..-13% at eight (was -20..-27%).
+  README: the measured profile and what remains (routed-expert placement, the KDA pair launch on the
+  uneven split, the forward's fixed cost).
 - **2026-11-08** -- the three-Spark kit measured against the sibling recipe re-baselined the same day
   (sparkDash + the fixed-prompt harness; [docs/speed/tp3/RESULTS.md](docs/speed/tp3/RESULTS.md)): the
   sibling's published as-is table reproduces within 1-3%; this fork's TP=3 at its defaults is

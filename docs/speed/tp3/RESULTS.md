@@ -196,3 +196,24 @@ TP3 verify costs, CACHE_FIRST=1 PROMPT_CACHE_GIB=12 — TP=3 at fork-TP2 parity,
 wall, -22..-26% decode and -21% prefill against the sibling engine at equal work. The remainder is
 L2 (shard the drafter's full MLP at world != 2; ~+5%, bounded) and L7 (the verify forward's fixed
 cost, ~16 ms above the sibling's at one row — the only path to its decode numbers).
+
+## Phase 3 diagnosis: the TP=3 forward attribution (TF_GLM_PROF=1, shared forwards, a call = one forward of N total rows)
+
+| rows | wall | kda | mla | gather_a+b | router | routed | head | dense |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 61.1 | 17.0 | 4.2 | 5.0 | 3.3 | 28.1 | 1.8 | 0.9 |
+| 8 | 76.2 | 18.0 | 4.5 | 5.3 | 3.8 | 41.0 | 1.9 | 0.9 |
+| 10 | 84.9 | 18.5 | 4.6 | 6.0 | 3.9 | 48.2 | 1.8 | 0.9 |
+
+TP=2's shared 8-row forward was 82.4 ms (routed 49.4, kda 16.4). Consequences:
+
+1. **The third rank bought 6 ms off the forward.** Routed experts dropped only 17% (49.4 -> 41.0),
+   not the 33% the 1/3 shard promised: with experts sharded 1/3, a row's 8 selected experts are
+   mostly on other ranks, so the activation exchange dominates the routed path. The fix class is
+   expert placement, not tile shapes — the deep project.
+2. **KDA rose 16.4 -> 18.0**: the uneven 22/21/21 split never takes the fused f_b+g_b pair launch
+   (patch 0033's test says an uneven stack never takes it). ~1.6 ms a round recoverable by an
+   aligned or tiled-uneven KDA decode path.
+3. **Gathers are small (5.3 ms of 76)**: transport is not the bottleneck — the 3-rank one-shot
+   exchange campaign (candidate #3) is not justified by the data. The remaining fixed-cost gap
+   against the sibling's forward must be glue/launch structure, checkable with nsys.

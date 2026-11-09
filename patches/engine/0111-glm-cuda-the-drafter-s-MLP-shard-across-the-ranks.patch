@@ -1,0 +1,110 @@
+From: MiaAI Lab <mia.ailab1@gmail.com>
+Subject: [PATCH] glm-cuda: the drafter's MLP shard across every rank (world 2 and up)
+
+rawBytes/dflash_load split the drafter's MLP FF/world for world >= 2 (FF=12288: 6144 at two
+ranks, 4096 at three), the block pass gathers each rank's fp32 partials of down as before, and
+df_sum2 sums w partials in rank order (at w=2 the same two operands in the same order, so the
+two-rank bits are unchanged). At three ranks the drafter's block stops running the full MLP on
+every rank redundantly: its pass was 9.19 ms shared at TP=3 against the sibling engine's 3.36.
+Drafts only propose: the target's replies are the same at any split; the gate is the target's
+token_sha plus the drafter pass ms and acceptance.
+---
+diff --git b/zig/kernels/cuda/glm_dflash.cu a/zig/kernels/cuda/glm_dflash.cu
+index 4f7a9eb23..08571c578 100644
+--- b/zig/kernels/cuda/glm_dflash.cu
++++ a/zig/kernels/cuda/glm_dflash.cu
+@@ -260,12 +260,15 @@ extern "C" __global__ void df_add(__nv_bfloat16* __restrict__ x, const __nv_bflo
+         x[r * D + c] = tobf(bf(x[r * D + c]) + bf(y[r * D + c]));
+ }
+ 
+-// out = bf16(g rank 0 + g rank 1): both ranks' gathered fp32 partials [2][R][D] of a split linear.
+-extern "C" __global__ void df_sum2(const float* __restrict__ g, __nv_bfloat16* __restrict__ out, int R) {
++// out = bf16(the w ranks' gathered fp32 partials [w][rows][D] of a split linear, summed in rank order;
++// the two-rank path's bits are unchanged: acc starts at rank 0's partial and adds the rest in order).
++extern "C" __global__ void df_sum2(const float* __restrict__ g, __nv_bfloat16* __restrict__ out, int rows, int w) {
+     const long long r = blockIdx.x;
+     for (int c = blockIdx.y * 1024 + threadIdx.x; c < (blockIdx.y + 1) * 1024; c += blockDim.x) {
+         const long long i = r * D + c;
+-        out[i] = tobf(g[i] + g[(long long)R * D + i]);
++        float acc = g[i];
++        for (int k = 1; k < w; ++k) acc += g[(long long)k * rows * D + i];
++        out[i] = tobf(acc);
+     }
+ }
+ 
+diff --git b/zig/src/families/glm/dflash.zig a/zig/src/families/glm/dflash.zig
+index 23c883c07..4c389a0b9 100644
+--- b/zig/src/families/glm/dflash.zig
++++ a/zig/src/families/glm/dflash.zig
+@@ -36,7 +36,7 @@ pub const ring_bytes: u64 = LAYERS * 2 * @as(u64, @intCast(WIN)) * KVW * 2;
+ 
+ /// Device bytes of the loader's raw scratch: a 4-bit linear's words, scales and biases, for the largest at `world`.
+ pub fn rawBytes(bits: u8, world: usize) usize {
+-    const ff: usize = if (world == 2) FF / 2 else FF; // the MLP width a rank holds, as dflash_load splits it
++    const ff: usize = if (world >= 2) FF / world else FF; // the MLP width a rank holds, as dflash_load splits it
+     const nk: usize = @max(5 * D * D, 2 * ff * D); // fc, or gate and up stacked
+     // the 32-group scratch (TF_GLM_DFLASH2_Q32) doubles the scales and biases: sized for it at either setting
+     return if (bits == 4) nk / 2 + 2 * nk / 16 + 1024 else 256;
+@@ -106,7 +106,7 @@ pub const Drafter = struct {
+     norm: u64 = 0,
+     pred: []u16 = &.{}, // the selector's codebooks, bf16 [VOCAB][RANK] (host: it reads 16 rows a draft)
+     succ: []u16 = &.{},
+-    split: bool, // the MLP split across two ranks (gate and up by rows, down by K)
++    split: bool, // the MLP split across the ranks (gate and up by rows, down by K); world 2 and up
+     ff: usize, // the MLP width this rank holds
+     rank: usize,
+     world: usize,
+@@ -138,7 +138,7 @@ pub const Drafter = struct {
+     logits: u64 = 0,
+     part: u64 = 0, // the linears' K-slice partials
+     gs: u64 = 0, // a 4-bit linear's input group sums [MAX_CTX][5 * D / 64]
+-    sums: u64 = 0, // the split down's gathered fp32 partials [2][MAX_M][D]
++    sums: u64 = 0, // the split down's gathered fp32 partials [world][MAX_M][D]
+     cin: u64 = 0,
+     c1: u64 = 0,
+     ctx: u64 = 0,
+diff --git b/zig/src/families/glm/dflash_block.zig a/zig/src/families/glm/dflash_block.zig
+index aa4986c5c..80d8d0996 100644
+--- b/zig/src/families/glm/dflash_block.zig
++++ a/zig/src/families/glm/dflash_block.zig
+@@ -158,7 +158,7 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
+             a.add(@as(i32, @intCast(dr.ff)));
+             try go(dr.k.swiglu, .{ .x = @intCast(M), .y = @intCast(dr.ff / 1024) }, 256, e, &a);
+         }
+-        if (dr.split) { // each rank's half of down's K as fp32 partials, gathered and summed
++        if (dr.split) { // each rank's shard of down's K as fp32 partials, gathered and summed
+             const bytes = M * D * 4;
+             try linB(dr, e, dr.act, l.down, dr.sums + e.share.rank * bytes, M, true);
+             try gather(e, dr.sums, bytes);
+@@ -166,6 +166,7 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
+             a.add(dr.sums);
+             a.add(dr.a);
+             a.add(@as(i32, @intCast(M)));
++            a.add(@as(i32, @intCast(dr.world)));
+             try go(dr.k.sum2, .{ .x = @intCast(M), .y = D / 1024 }, 256, e, &a);
+         } else try linB(dr, e, dr.act, l.down, dr.a, M, false);
+         try conv(dr, e, dr.a, 1, l.m_base + 2 * D * 2, dr.x, true, M);
+diff --git b/zig/src/families/glm/dflash_load.zig a/zig/src/families/glm/dflash_load.zig
+index 276b1f5cd..20315323d 100644
+--- b/zig/src/families/glm/dflash_load.zig
++++ a/zig/src/families/glm/dflash_load.zig
+@@ -158,8 +158,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+         const offs = x.value_ptr.object.get("data_offsets").?.array.items;
+         try ents.put(x.key_ptr.*, .{ .off = 8 + hlen + @as(u64, @intCast(offs[0].integer)), .n = @intCast(offs[1].integer - offs[0].integer) });
+     }
+-    const split = world == 2;
+-    const ff: usize = if (split) FF / 2 else FF;
++    const split = world >= 2;
++    const ff: usize = if (split) FF / world else FF;
+     const small: u64 = 6 * 4096 * 2 + 2 * 128 * 2 + 2 * 2 * 2 * D * 2 + 16 * 256;
+     const per: u64 = if (bits == 4) 1 else 4; // quarter-bytes a weight: 4 bits (plus scales and biases below) or bf16
+     const lin_elems: u64 = df.QKV * D + 2 * KVW * D + D * D + 2 * ff * D + 2 * KVW * D + 5 * D * D / df.LAYERS;
+@@ -262,7 +262,7 @@ fn carve(dr: *Drafter, d: *const cuda.Driver, head_n: usize) !void {
+         .{ "qkv", M * df.QKV * 2 },                                                              .{ "q", M * D * 2 },                        .{ "kb", M * KVW * 2 },              .{ "vb", M * KVW * 2 },
+         .{ "att", M * D * 2 },                                                                   .{ "a", M * D * 2 },                        .{ "gu", M * 2 * FF * 2 },           .{ "act", M * FF * 2 },
+         .{ "hn", M * D * 2 },                                                                    .{ "xs", M * (D / gwidth) * 4 },            .{ "g", M * df.RANK * 4 },           .{ "logits", M * head_n * 2 },
+-        .{ "part", part },                                                                       .{ "gs", C * 5 * (D / gwidth) * 4 },        .{ "sums", 2 * M * D * 4 },          .{ "cin", C * df.TAP_ROW },
++        .{ "part", part },                                                                       .{ "gs", C * 5 * (D / gwidth) * 4 },        .{ "sums", dr.world * M * D * 4 },   .{ "cin", C * df.TAP_ROW },
+         .{ "c1", C * D * 2 },                                                                    .{ "ctx", C * D * 2 },                      .{ "ckv", C * 2 * KVW * 2 },         .{ "taps_step", df.STEP_ROWS * df.TAP_ROW },
+         .{ "taps_prefill", C * df.TAP_ROW },                                                     .{ "ids", M * 4 },                          .{ "bpos", M * 4 },                  .{ "rings", df.MAX_S * 8 },
+         .{ "starts", df.MAX_S * 8 },                                                             .{ "froms", df.MAX_S * 8 },                 .{ "cpos", C * 8 },                  .{ "crings", C * 8 },

@@ -217,3 +217,27 @@ TP=2's shared 8-row forward was 82.4 ms (routed 49.4, kda 16.4). Consequences:
 3. **Gathers are small (5.3 ms of 76)**: transport is not the bottleneck — the 3-rank one-shot
    exchange campaign (candidate #3) is not justified by the data. The remaining fixed-cost gap
    against the sibling's forward must be glue/launch structure, checkable with nsys.
+
+## Engine patch 0111: the drafter's MLP shard across every rank (2026-11-09, measured)
+
+Patch: `0111-glm-cuda-the-drafter-s-MLP-shard-across-the-ranks.patch` — dflash_load splits FF/world
+for world >= 2 (12288/3 = 4096 a rank at TP=3), the block pass gathers each rank's fp32 partials of
+down through the world-generic allGather, and df_sum2 sums w partials in rank order (at w=2 the same
+two operands in the same order: the two-rank path's bits are unchanged).
+
+| metric | pre-0111 | 0111 |
+| --- | ---: | ---: |
+| drafter pass, lone / shared (trace d= medians) | 6.82 / 9.19 ms | **4.72 / 7.03 ms** |
+| verify line, lone | 37.57 + 4.68/row | 36.36 + 4.41/row |
+| 4-stream round | 92.5 ms | 87.0 ms |
+| harness 1/2/4/8 | 39.9 / 59.3 / 80.2 / 129.3 | **42.2 / 60.6 / 84.8-87.0 / 139.7** |
+| drafter device footprint | 0.93 GiB | 0.44 GiB |
+
+Gates: the contract corpus drafted-vs-undrafted at TP=3 is IDENTICAL (drafts only propose); the
+8-stream win (+8.0%) passes its 2x-spread noise gate; the 4-stream boot pair (87.0, 84.8) both read
++5.7% or more against 80.2. The 2-stream leg's 10.4% spread makes its +2% unreadable.
+
+Fork TP=3 on the harness now reads 42 / 61 / 85-87 / 140 against the sibling's 54 / 76 / 102 / 149-179:
+-26 -> -22% at one stream, -17..-20% at four, -6..-13% at eight (the sibling's 8-stream boots spread
+149-179). The drafter is no longer the gap; the routed-expert path (54% of the forward, exchange
+dominated) and the forward's fixed cost remain engine work of a different class.
